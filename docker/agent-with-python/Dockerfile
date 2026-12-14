@@ -32,7 +32,7 @@ WORKDIR /app
 # .python-version：钉死的版本会让 uv 去下载受管 Python，而不是用镜像自带的解释器。
 COPY pyproject.toml ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --no-dev
+    uv sync --no-dev --no-install-project
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     UV_CACHE_DIR=/data/crabscheduler-agent/uv-cache \
