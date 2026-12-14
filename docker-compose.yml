@@ -59,7 +59,7 @@ include:
 
 services:
   crabscheduler-server:
-    image: ghcr.io/lijc210/crabscheduler-server:${CS_SERVER_TAG:-latest}
+    image: ghcr.io/iqzz-com/crabscheduler-server:${CS_SERVER_TAG:-latest}
     container_name: crabscheduler-server
     # build:
     #   context: .
@@ -89,7 +89,7 @@ services:
       start_period: 10s
 
   crabscheduler-agent:
-    image: ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG:-latest}
+    image: ghcr.io/iqzz-com/crabscheduler-agent:${CS_AGENT_TAG:-latest}
     container_name: crabscheduler-agent
     # build:
     #   context: .

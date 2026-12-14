@@ -10,9 +10,9 @@ keywords:
   - cron
   - job
   - rust
-home: https://github.com/lijc210/crabscheduler
+home: https://github.com/iqzz-com/crabscheduler
 sources:
-  - https://github.com/lijc210/crabscheduler
+  - https://github.com/iqzz-com/crabscheduler
 maintainers:
   - name: crabscheduler contributors
 annotations:

@@ -4,7 +4,7 @@
 # BuildKit 不支持在 COPY --from 中展开变量，故用中间 stage 中转（官方建议写法）。
 ARG CS_AGENT_TAG=latest
 ARG CS_PYTHON_TAG=3.12-slim-trixie
-FROM ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
+FROM ghcr.io/iqzz-com/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
 
 FROM python:${CS_PYTHON_TAG}
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/

@@ -69,8 +69,8 @@ docker compose up -d          # 拉取官方镜像
 再用同名 tag 覆盖后 `docker compose up -d`：
 
 ```bash
-docker build --target server -t ghcr.io/lijc210/crabscheduler-server:latest .
-docker build --target agent  -t ghcr.io/lijc210/crabscheduler-agent:latest .
+docker build --target server -t ghcr.io/iqzz-com/crabscheduler-server:latest .
+docker build --target agent  -t ghcr.io/iqzz-com/crabscheduler-agent:latest .
 ```
 
 ### Kubernetes（Helm）

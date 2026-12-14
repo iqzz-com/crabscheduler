@@ -10,7 +10,7 @@ ARG CS_DOCKER_TAG=27-cli
 # 所以先用一个 stage 承接（FROM 支持展开），再按 stage 名复制。
 FROM docker:${CS_DOCKER_TAG} AS docker-cli
 
-FROM ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG}
+FROM ghcr.io/iqzz-com/crabscheduler-agent:${CS_AGENT_TAG}
 
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 

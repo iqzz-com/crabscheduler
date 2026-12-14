@@ -19,7 +19,7 @@ Chart 位于 [`deploy/helm/crabscheduler`](../deploy/helm/crabscheduler)，把�
 
 - Kubernetes ≥ 1.24，Helm 3。
 - 一个可用的默认 StorageClass（或为各卷指定 `storageClass`）。
-- 镜像：`ghcr.io/lijc210/crabscheduler-server` 与 `...-agent`，默认 tag 取 chart 的
+- 镜像：`ghcr.io/iqzz-com/crabscheduler-server` 与 `...-agent`，默认 tag 取 chart 的
   `appVersion`。私有仓库请配置 `imagePullSecrets`。需要 Python / Java 运行时，请自行构建
   [`docker/agent-with-python`](../docker/agent-with-python)、
   [`docker/agent-with-java`](../docker/agent-with-java) 并覆盖 `agent.image`。

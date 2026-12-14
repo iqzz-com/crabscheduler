@@ -4,7 +4,7 @@
 # JDK image supports running applications and compiling Java source files.
 ARG CS_AGENT_TAG=latest
 ARG CS_JAVA_TAG=11-jdk-noble
-FROM ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
+FROM ghcr.io/iqzz-com/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
 
 FROM eclipse-temurin:${CS_JAVA_TAG}
 

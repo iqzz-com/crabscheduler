@@ -41,7 +41,7 @@ persistenceKeepOnUninstall: true
 
 server:
   image:
-    repository: ghcr.io/lijc210/crabscheduler-server
+    repository: ghcr.io/iqzz-com/crabscheduler-server
     tag: ""
     pullPolicy: IfNotPresent
 
@@ -128,7 +128,7 @@ agent:
 
   image:
     # 需要 Python / Java 运行时请换成 docker/agent-with-python、docker/agent-with-java 构建的镜像。
-    repository: ghcr.io/lijc210/crabscheduler-agent
+    repository: ghcr.io/iqzz-com/crabscheduler-agent
     tag: ""
     pullPolicy: IfNotPresent
 

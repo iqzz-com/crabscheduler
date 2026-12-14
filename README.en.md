@@ -76,8 +76,8 @@ The main compose file only pulls images; it has no `build` section. After changi
 build locally with the repo-root `Dockerfile`, overwrite the same tags, then `docker compose up -d`:
 
 ```bash
-docker build --target server -t ghcr.io/lijc210/crabscheduler-server:latest .
-docker build --target agent  -t ghcr.io/lijc210/crabscheduler-agent:latest .
+docker build --target server -t ghcr.io/iqzz-com/crabscheduler-server:latest .
+docker build --target agent  -t ghcr.io/iqzz-com/crabscheduler-agent:latest .
 ```
 
 ### Kubernetes (Helm)
