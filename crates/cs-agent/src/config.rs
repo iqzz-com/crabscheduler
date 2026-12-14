@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -10,6 +10,7 @@ use cs_core::model::Labels;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 use crate::logs::{CaptureLayer, LogBuffer};
 
@@ -126,6 +127,81 @@ impl Config {
     /// Persistent local cache for managed script releases.
     pub fn release_dir(&self) -> PathBuf {
         self.data_dir.join("script-releases")
+    }
+}
+
+/// Load the stable node id, creating it on first boot.
+///
+/// The id is persisted under the data dir so a restarted agent can reclaim its
+/// name immediately instead of waiting for the server to mark the old row
+/// offline. A different id means a different process and must be rejected.
+pub async fn load_or_create_agent_id(data_dir: &Path) -> anyhow::Result<Uuid> {
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Identity {
+        agent_id: Uuid,
+    }
+
+    tokio::fs::create_dir_all(data_dir)
+        .await
+        .with_context(|| format!("create agent data directory {}", data_dir.display()))?;
+    let path = data_dir.join("agent-id.json");
+
+    loop {
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => match serde_json::from_slice::<Identity>(&bytes) {
+                Ok(identity) => return Ok(identity.agent_id),
+                Err(err) => {
+                    // A torn or hand-edited file cannot prove identity. Move it
+                    // aside so the next iteration can create a fresh one.
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "agent identity file is invalid; generating a new id"
+                    );
+                    let corrupt =
+                        data_dir.join(format!("agent-id.json.corrupt-{}", Uuid::new_v4()));
+                    tokio::fs::rename(&path, &corrupt).await.with_context(|| {
+                        format!("move invalid identity file {}", path.display())
+                    })?;
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let id = Uuid::new_v4();
+                // create_new makes concurrent first boots converge: one writer
+                // wins and everyone else re-reads the stored id.
+                match tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .await
+                {
+                    Ok(mut file) => {
+                        file.write_all(&serde_json::to_vec(&Identity { agent_id: id })?)
+                            .await
+                            .with_context(|| {
+                                format!("write agent identity file {}", path.display())
+                            })?;
+                        file.sync_all().await.with_context(|| {
+                            format!("flush agent identity file {}", path.display())
+                        })?;
+                        return Ok(id);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("create agent identity file {}", path.display())
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("read agent identity file {}", path.display()));
+            }
+        }
     }
 }
 
@@ -542,5 +618,30 @@ mod tests {
             Config::resolve(Args::parse_from(["cs-agent".to_string()]), vars).unwrap_err()
         );
         assert!(error.contains("expected key=value"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn agent_identity_survives_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_or_create_agent_id(dir.path()).await.unwrap();
+        let second = load_or_create_agent_id(dir.path()).await.unwrap();
+        assert_eq!(first, second);
+        assert!(dir.path().join("agent-id.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_identity_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent-id.json"), "not json").unwrap();
+        let fresh = load_or_create_agent_id(dir.path()).await.unwrap();
+        assert_eq!(load_or_create_agent_id(dir.path()).await.unwrap(), fresh);
+        let moved_aside = std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("corrupt")
+        });
+        assert!(moved_aside, "the invalid file is kept for inspection");
     }
 }

@@ -502,6 +502,9 @@ async fn main() -> anyhow::Result<()> {
             ..Workspace::default()
         })
         .collect();
+    let agent_identity = config::load_or_create_agent_id(&config.data_dir)
+        .await
+        .map_err(|err| anyhow::anyhow!("cannot load or create agent identity: {err:#}"))?;
     let registration = AgentRegisterRequest {
         name: config.name.clone(),
         hostname: config::hostname(),
@@ -512,6 +515,7 @@ async fn main() -> anyhow::Result<()> {
         label: String::new(),
         capacity: base_capacity as i64,
         protocol_version: AGENT_PROTOCOL_VERSION,
+        agent_id: Some(agent_identity),
     };
     let agent_id = client::register(&http, &config.server_url, &registration).await?;
     info!(

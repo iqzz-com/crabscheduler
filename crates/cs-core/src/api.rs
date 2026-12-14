@@ -493,6 +493,10 @@ pub struct AgentRegisterRequest {
     /// Protocol implemented by the agent build; absent on older agents.
     #[serde(default)]
     pub protocol_version: u32,
+    /// Stable identity persisted by the agent so a restart can reclaim its name.
+    /// Absent on older agents, which cannot prove they own the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

@@ -695,6 +695,68 @@ fn internal(err: impl std::fmt::Display) -> ApiError {
     ApiError::internal(err.to_string())
 }
 
+/// Resolve a script root whose final component does not exist yet.
+///
+/// Canonicalizing the deepest existing ancestor keeps symlinks and `..` in the
+/// existing part of the path accounted for, so the overlap checks below still
+/// operate on a trustworthy absolute path. The missing suffix is appended as-is.
+fn resolve_missing_dir(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current: &Path = absolute.as_path();
+    loop {
+        match std::fs::canonicalize(current) {
+            Ok(resolved) => {
+                let mut resolved = resolved;
+                for part in suffix.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    return Err(err.into());
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = current.parent() else {
+                    return Err(err.into());
+                };
+                current = parent;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// Resolve a workspace's script root at startup.
+///
+/// A missing directory is a recoverable misconfiguration: warn and keep the
+/// absolute path so the administrator can correct it in the console. Other
+/// failures (permissions, a path that is a file) still abort startup.
+async fn resolve_workspace_root(name: &str, raw: &str) -> anyhow::Result<PathBuf> {
+    let path = Path::new(raw);
+    match tokio::fs::canonicalize(path).await {
+        Ok(root) => {
+            anyhow::ensure!(
+                root.is_dir(),
+                "workspace `{name}` must point to a directory"
+            );
+            Ok(root)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                workspace = %name,
+                path = %raw,
+                error = %err,
+                "workspace script directory is missing; the server starts without it so the path can be corrected in the console"
+            );
+            resolve_missing_dir(path)
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("workspace `{name}` script directory `{raw}` must exist")),
+    }
+}
+
 /// Load the workspaces served by this process.
 ///
 /// Returns the catalog, the per-workspace states, and the console state that
@@ -721,25 +783,14 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces, AppSt
     let primary = Store::connect(&database_url).await?;
     let mut bootstrap_roots = BTreeMap::new();
     for (id, dir) in &bootstrap {
-        let root = if bootstrap.len() == 1 {
+        if bootstrap.len() == 1 {
+            // A single configured root is still created on first start; only an
+            // explicitly multi-space bootstrap has to tolerate a missing path.
             tokio::fs::create_dir_all(dir).await.map_err(|err| {
                 crate::fs_hint::error(dir, "create the workspace script directory", &err)
             })?;
-            tokio::fs::canonicalize(dir).await.with_context(|| {
-                format!(
-                    "workspace `{id}` script directory `{}` must exist",
-                    dir.display()
-                )
-            })?
-        } else {
-            tokio::fs::canonicalize(dir).await.with_context(|| {
-                format!(
-                    "workspace `{id}` script directory `{}` must exist",
-                    dir.display()
-                )
-            })?
-        };
-        anyhow::ensure!(root.is_dir(), "workspace `{id}` must point to a directory");
+        }
+        let root = resolve_workspace_root(id, &dir.to_string_lossy()).await?;
         bootstrap_roots.insert(id.clone(), root.to_string_lossy().into_owned());
     }
     let infos = primary.load_workspaces(&bootstrap_roots).await?;
@@ -754,19 +805,7 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces, AppSt
 
     let mut roots = BTreeMap::new();
     for info in &infos {
-        let root = tokio::fs::canonicalize(&info.script_root)
-            .await
-            .with_context(|| {
-                format!(
-                    "workspace `{}` script directory `{}` must exist",
-                    info.name, info.script_root
-                )
-            })?;
-        anyhow::ensure!(
-            root.is_dir(),
-            "workspace `{}` must point to a directory",
-            info.name
-        );
+        let root = resolve_workspace_root(&info.name, &info.script_root).await?;
         if let Some((other, other_root)) = roots.iter().find(|(_, other): &(&String, &PathBuf)| {
             other.starts_with(&root) || root.starts_with(other.as_path())
         }) {

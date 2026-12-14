@@ -205,8 +205,8 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | ---------------------------------------- | --------------------------- | ------------------------------------------------------------------------ |
 | `CS_SERVER_URL`                          | `http://127.0.0.1:8080`     | Control plane URL                                                        |
 | `CS_AGENT_TOKEN`                         | `dev-agent-token-change-me` | Replace with the same random token as the server                         |
-| `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent data root; script release cache lives here                         |
-| `CS_AGENT_NAME`                          | hostname                    | Agent name, and its identity: the same name is the same node             |
+| `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent data root: release cache and node identity id; must survive restarts |
+| `CS_AGENT_NAME`                          | hostname                    | Agent name, and its identity: the agent persists an id under `CS_DATA_DIR`; same name with a different id fails at startup |
 | `CS_AGENT_CAPACITY`                      | `8`                         | Startup concurrency capacity (1–256)                                     |
 | `CS_AGENT_LOG`                           | `info`                      | Agent only; tracing filter, `RUST_LOG` has no effect                     |
 | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | Hosts allowed to serve release sync over plain HTTP; `*` trusts any host |

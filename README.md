@@ -188,8 +188,8 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | ---------------------------------------- | --------------------------- | ------------------------------------------------------ |
 | `CS_SERVER_URL`                          | `http://127.0.0.1:8080`     | 控制平面地址                                           |
 | `CS_AGENT_TOKEN`                         | `dev-agent-token-change-me` | 务必改为与服务端相同的随机令牌                         |
-| `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此                   |
-| `CS_AGENT_NAME`                          | 主机名                      | 节点名称，也是节点身份（同名即同一节点）               |
+| `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存与节点身份 id 存放于此；须跨重启持久化 |
+| `CS_AGENT_NAME`                          | 主机名                      | 节点名称，也是节点身份；Agent 在 `CS_DATA_DIR` 持久化身份 id，同名但 id 不同时启动失败 |
 | `CS_AGENT_CAPACITY`                      | `8`                         | 启动并发容量（1–256）                                  |
 | `CS_AGENT_LOG`                           | `info`                      | 仅 Agent；tracing 过滤规则，`RUST_LOG` 不生效          |
 | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机 |

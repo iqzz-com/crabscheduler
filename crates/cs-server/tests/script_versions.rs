@@ -314,14 +314,11 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
         get(&app, "/agents").await[0]["localScriptRelease"]["summary"],
         "second"
     );
-    call(
-        &app,
-        "POST",
-        "/agent/register",
-        registration,
-        StatusCode::OK,
-    )
-    .await;
+    // The persisted id lets the same node reclaim its name without waiting for
+    // the offline timeout, which also resets its release status.
+    let mut takeover = registration.clone();
+    takeover["agentId"] = json!(agent);
+    call(&app, "POST", "/agent/register", takeover, StatusCode::OK).await;
     assert_eq!(
         get(&app, "/agents").await[0]["scriptRelease"]["status"],
         "not_ready"
@@ -661,7 +658,7 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     let job_id = Uuid::parse_str(job["id"].as_str().unwrap()).unwrap();
     // The run is only used to verify script pinning; a registered node gives
     // the single-node mode an eligible target.
-    state
+    let pinned_agent = state
         .store
         .register_agent(&AgentRegisterRequest {
             name: "pinned".into(),
@@ -673,6 +670,7 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
             label: String::new(),
             capacity: 1,
             protocol_version: 0,
+            agent_id: None,
         })
         .await
         .unwrap();
@@ -743,11 +741,12 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     // The directory need not even exist while publishing a saved snapshot.
     fs::rename(&root, base.path().join("moved")).unwrap();
     publish(&app, second_id, StatusCode::CREATED).await;
+    // The persisted id reclaims the name without an offline wait.
     let agent = call(
         &app,
         "POST",
         "/agent/register",
-        json!({"name":"pinned", "hostname":"test", "os":"unix", "arch":"test", "version":"test", "capacity":1}),
+        json!({"name":"pinned", "hostname":"test", "os":"unix", "arch":"test", "version":"test", "capacity":1, "agentId":pinned_agent}),
         StatusCode::OK,
     )
     .await;

@@ -3188,44 +3188,45 @@ impl Store {
 
     // ── Agents ──────────────────────────────────────────────────────────────
 
-    /// Register an agent. The node name is the identity, so re-registering the
-    /// same name refreshes the existing row instead of creating duplicates even
-    /// when the hostname changed — a recreated container gets a new hostname.
-    /// Taking over a name that is still online under another hostname logs a
-    /// warning: the two processes then share one node record.
+    /// Register an agent. The node name is the identity; `agent_id` proves that
+    /// a registration belongs to the same process lineage.
+    ///
+    /// - Same name and matching id: a restart, so refresh the row in place even
+    ///   while it is still online — no offline timeout has to elapse.
+    /// - Same name but different or missing id: a second process, or an older
+    ///   agent that cannot prove it owns the name. Refuse with a conflict so
+    ///   the two do not share one node record, capacity and task stream.
+    /// - New name: create the row, using the supplied id when present so a
+    ///   crash before the agent persists it still leaves a stable identity.
     pub async fn register_agent(&self, request: &AgentRegisterRequest) -> CsResult<Uuid> {
         let labels = labels_to_json(&request.labels)?;
         let now = to_ts(Utc::now());
         let name = request.name.trim();
 
-        // The hostname and the status of the row this name already owns are only
-        // read to detect a duplicate: two processes sharing a name is a
-        // misconfiguration, and the only trace of it would otherwise be the
-        // hostname silently flipping in the console.
-        let existing: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT id, hostname, status, last_heartbeat_at FROM agents WHERE name = ?",
-        )
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+        // The hostname is descriptive only; the persisted id decides whether
+        // this is the same node coming back or a different process with the
+        // same name. Keep reading the old heartbeat for the diagnostic log.
+        let existing: Option<(String, String, String)> =
+            sqlx::query_as("SELECT id, hostname, last_heartbeat_at FROM agents WHERE name = ?")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
 
-        if let Some((raw_id, hostname, status, last_heartbeat_at)) = existing {
+        if let Some((raw_id, hostname, last_heartbeat_at)) = existing {
             let id = parse_uuid(&raw_id)?;
-            // Rejecting the registration is not an option: a recreated container
-            // comes back with a new hostname while the old row is still online,
-            // and that is the normal case. Report it instead, so an operator that
-            // started a second node with the same `CS_AGENT_NAME` can see why the
-            // two processes share one capacity and steal each other's tasks.
-            if takes_over_live_name(&status, &hostname, &request.hostname) {
+            if request.agent_id != Some(id) {
                 tracing::warn!(
                     agent = %name,
-                    previous_hostname = %hostname,
-                    hostname = %request.hostname,
+                    hostname = %hostname,
                     previous_last_heartbeat_at = %last_heartbeat_at,
-                    "node name is already in use: another hostname registered while this node \
-                     is still online, so both processes now run as the same node"
+                    provided_agent_id = ?request.agent_id,
+                    "refusing agent registration: node name is owned by another identity"
                 );
+                return Err(CsError::conflict(format!(
+                    "agent name `{name}` is already registered with another identity \
+                     (hostname `{hostname}`); stop that node or wait until it is offline"
+                )));
             }
             sqlx::query(
                 "UPDATE agents SET hostname = ?, os = ?, arch = ?, version = ?, protocol_version = ?, \
@@ -3261,7 +3262,24 @@ impl Store {
             return Ok(id);
         }
 
-        let id = Uuid::new_v4();
+        let id = match request.agent_id {
+            Some(provided) => {
+                // Never let one node's id be adopted by a different name.
+                let holder: Option<String> =
+                    sqlx::query_scalar("SELECT name FROM agents WHERE id = ?")
+                        .bind(provided.to_string())
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(db_err)?;
+                if let Some(holder) = holder {
+                    return Err(CsError::conflict(format!(
+                        "agent id `{provided}` already belongs to node `{holder}`"
+                    )));
+                }
+                provided
+            }
+            None => Uuid::new_v4(),
+        };
         sqlx::query(
             "INSERT INTO agents (id, name, hostname, os, arch, version, protocol_version, labels, \
              label, capacity, status, last_heartbeat_at, online_since, registered_at) \
@@ -4013,15 +4031,6 @@ fn run_eligibility(run: &str) -> String {
     format!("({run}.target_agent_id = ? OR ({run}.target_agent_id IS NULL AND ({eligibility})))")
 }
 
-/// Whether this registration takes a node name over from a node that is still
-/// online somewhere else.
-///
-/// A recreated container does exactly that with a new hostname, so this cannot
-/// reject the registration — it is the signal the log warning is built on.
-fn takes_over_live_name(existing_status: &str, existing_hostname: &str, hostname: &str) -> bool {
-    existing_status == "online" && existing_hostname != hostname
-}
-
 fn push_run_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &RunFilter) {
     if let Some(queued_after) = filter.queued_after {
         qb.push(" AND r.queued_at >= ")
@@ -4341,7 +4350,6 @@ fn ensure_parent_dir(database_url: &str) -> CsResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::takes_over_live_name;
     use super::Store;
 
     #[tokio::test]
@@ -4354,20 +4362,5 @@ mod tests {
         assert_eq!(counts.online_agents, 0);
         assert_eq!(counts.running_runs, 0);
         assert_eq!(counts.queued_runs, 0);
-    }
-
-    #[test]
-    fn a_name_held_online_by_another_host_is_reported() {
-        // The same `CS_AGENT_NAME` started twice: two processes, one node.
-        assert!(takes_over_live_name("online", "3f2a9c1b", "6b0d7e24"));
-    }
-
-    #[test]
-    fn a_recreated_container_is_not_reported() {
-        // A restart or recreate reuses the name from the same hostname, and the
-        // old row is still online for a moment either way.
-        assert!(!takes_over_live_name("online", "3f2a9c1b", "3f2a9c1b"));
-        // The previous node already went offline: nothing is shared.
-        assert!(!takes_over_live_name("offline", "3f2a9c1b", "6b0d7e24"));
     }
 }

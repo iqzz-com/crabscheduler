@@ -31,7 +31,11 @@ use crate::workspaces::{WorkspaceRegistry, Workspaces};
     tag = "Agents",
     security(("AgentToken" = [])),
     request_body = AgentRegisterRequest,
-    responses((status = 200, description = "Registered agent", body = AgentRegisterResponse), (status = 401, description = "Invalid agent token"))
+    responses(
+        (status = 200, description = "Registered agent", body = AgentRegisterResponse),
+        (status = 401, description = "Invalid agent token"),
+        (status = 409, description = "Agent name is already in use by another node or process")
+    )
 )]
 pub async fn register(
     State(state): State<AppState>,

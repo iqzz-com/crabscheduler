@@ -125,6 +125,26 @@ async fn register_with_labels(store: &Store, name: &str, labels: Labels) -> Uuid
             label: String::new(),
             capacity: 1,
             protocol_version: 0,
+            agent_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// Re-register a name while claiming a specific persisted identity.
+async fn register_as(store: &Store, name: &str, agent_id: Uuid, hostname: &str) -> Uuid {
+    store
+        .register_agent(&AgentRegisterRequest {
+            name: name.into(),
+            hostname: hostname.into(),
+            os: "linux".into(),
+            arch: "arm64".into(),
+            version: "test".into(),
+            labels: BTreeMap::new(),
+            label: String::new(),
+            capacity: 1,
+            protocol_version: 0,
+            agent_id: Some(agent_id),
         })
         .await
         .unwrap()
@@ -136,7 +156,8 @@ async fn agent_identity_is_the_node_name_not_the_hostname() {
     let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let agent_id = register(&store, "company-server").await;
 
-    // A recreated container comes back with a different hostname.
+    // A recreated container comes back with a different hostname but the same
+    // persisted id, so it reclaims the name without waiting for offline.
     let same = store
         .register_agent(&AgentRegisterRequest {
             name: "company-server".into(),
@@ -148,6 +169,7 @@ async fn agent_identity_is_the_node_name_not_the_hostname() {
             label: String::new(),
             capacity: 2,
             protocol_version: 3,
+            agent_id: Some(agent_id),
         })
         .await
         .unwrap();
@@ -157,6 +179,80 @@ async fn agent_identity_is_the_node_name_not_the_hostname() {
     assert_eq!(agents.len(), 1, "one node name keeps one row");
     assert_eq!(agents[0].hostname, "9f2c1ab4d7e0");
     assert_eq!(agents[0].capacity, 2);
+}
+
+#[tokio::test]
+async fn a_name_is_reclaimed_only_by_its_persisted_id() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
+    let agent_id = register(&store, "worker").await;
+
+    // A different identity (or no identity at all) must not take the name.
+    for provided in [None, Some(Uuid::new_v4())] {
+        let error = store
+            .register_agent(&AgentRegisterRequest {
+                name: "worker".into(),
+                hostname: "other-host".into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                version: "test".into(),
+                labels: BTreeMap::new(),
+                label: String::new(),
+                capacity: 1,
+                protocol_version: 0,
+                agent_id: provided,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, cs_core::CsError::Conflict(_)), "{error:?}");
+    }
+    let agents = agent_snapshot(&store).await.unwrap();
+    assert_eq!(
+        agents.len(),
+        1,
+        "a rejected duplicate leaves one node record"
+    );
+    assert_eq!(
+        agents[0].hostname, "test",
+        "the online process keeps the node"
+    );
+
+    // The same id reclaims the name immediately, even while still online.
+    let same = register_as(&store, "worker", agent_id, "new-host").await;
+    assert_eq!(same, agent_id);
+    let agents = agent_snapshot(&store).await.unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].hostname, "new-host");
+}
+
+#[tokio::test]
+async fn a_supplied_id_is_used_for_a_new_name_but_cannot_be_hijacked() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
+    let supplied = Uuid::new_v4();
+    assert_eq!(
+        register_as(&store, "first", supplied, "host-a").await,
+        supplied
+    );
+
+    // The same id cannot be adopted by a different name.
+    let error = store
+        .register_agent(&AgentRegisterRequest {
+            name: "second".into(),
+            hostname: "host-b".into(),
+            os: "linux".into(),
+            arch: "arm64".into(),
+            version: "test".into(),
+            labels: BTreeMap::new(),
+            label: String::new(),
+            capacity: 1,
+            protocol_version: 0,
+            agent_id: Some(supplied),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, cs_core::CsError::Conflict(_)), "{error:?}");
+    assert_eq!(agent_snapshot(&store).await.unwrap().len(), 1);
 }
 
 /// A node that cannot install a version says why. The console reads the reason
@@ -226,8 +322,9 @@ async fn a_failed_release_report_carries_its_reason_once() {
     );
 
     // A restart forgets both lists: the console must show "waiting", not a
-    // failure left over from the process that just went away.
-    register(&store, "worker").await;
+    // failure left over from the process that just went away. The persisted id
+    // lets it reclaim the name without waiting for the offline timeout.
+    register_as(&store, "worker", agent_id, "test").await;
     let mut agents = store.list_agents().await.unwrap();
     let release = agents.remove(0).script_release.expect("active release");
     assert!(matches!(release.status, AgentReleaseStatus::NotReady));
@@ -287,7 +384,11 @@ async fn agent_online_since_resets_when_it_registers_or_recovers() {
     let first_online_since = store.get_agent(agent_id).await.unwrap().online_since;
 
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    assert_eq!(register(&store, "uptime-agent").await, agent_id);
+    // The persisted id reclaims the name without an offline wait.
+    assert_eq!(
+        register_as(&store, "uptime-agent", agent_id, "test").await,
+        agent_id
+    );
     let registered_again = store.get_agent(agent_id).await.unwrap();
     assert!(registered_again.online_since > first_online_since);
 
@@ -1726,6 +1827,7 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
             label: String::new(),
             capacity: 2,
             protocol_version: 0,
+            agent_id: None,
         })
         .await
         .unwrap();

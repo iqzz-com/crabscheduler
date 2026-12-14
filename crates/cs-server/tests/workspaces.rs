@@ -2356,3 +2356,50 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
     names.sort_unstable();
     assert_eq!(names, ["resident-env", "scheduled-env"], "{jobs}");
 }
+
+#[tokio::test]
+async fn a_missing_workspace_script_directory_does_not_block_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let existing = base.join("scripts");
+    std::fs::create_dir(&existing).unwrap();
+    workspaces::load(config(base, &json!({"default": existing})))
+        .await
+        .unwrap();
+
+    // Simulate a workspace whose script directory was moved away or never
+    // mounted: the row persists while the path on disk is gone.
+    let missing = base.join("moved-away/scripts");
+    // On macOS the temp dir is reached through /var, which canonicalizes to
+    // /private/var; use the same resolved base for the expected path.
+    let resolved_missing = std::fs::canonicalize(base)
+        .unwrap()
+        .join("moved-away/scripts");
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        base.join("data/crabscheduler.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE workspaces SET script_root = ? WHERE name = 'default'")
+        .bind(missing.display().to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let (catalog, states, console) = workspaces::load(config_without_workspaces(base))
+        .await
+        .unwrap();
+    assert_eq!(catalog.ids, vec!["default"]);
+    assert_eq!(
+        states["default"].scripts_root().unwrap(),
+        resolved_missing.as_path()
+    );
+    // The console stays reachable so the operator can correct the path.
+    let app = console_app(catalog, states, console).await;
+    assert_eq!(
+        get(&app, "/workspaces").await["defaultId"],
+        json!("default")
+    );
+}
