@@ -5,12 +5,11 @@ use std::time::Duration;
 
 use cs_agent::{client, config, docker, executor, logs, releases};
 use cs_core::api::{
-    valid_workspace_name, AgentContactRequest, AgentLogPushRequest, AgentLogStream,
-    AgentRegisterRequest, AgentReleaseReport, AgentRunLogPushRequest, RunLogStream,
-    TaskResultRequest, WorkspaceContact, WorkspaceContactResponse, AGENT_PROTOCOL_VERSION,
-    DEFAULT_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS,
-    MAX_AGENT_BATCH_RESULT_BYTES, MAX_AGENT_LOG_ENTRIES, MAX_AGENT_POLL_INTERVAL_SECS,
-    MAX_AGENT_WORKSPACES, MAX_RUN_LOG_ENTRIES,
+    AgentContactRequest, AgentLogPushRequest, AgentLogStream, AgentRegisterRequest,
+    AgentReleaseReport, AgentRunLogPushRequest, RunLogStream, TaskResultRequest, WorkspaceContact,
+    WorkspaceContactResponse, AGENT_PROTOCOL_VERSION, DEFAULT_AGENT_POLL_INTERVAL_SECS,
+    MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_BATCH_RESULT_BYTES,
+    MAX_AGENT_LOG_ENTRIES, MAX_AGENT_POLL_INTERVAL_SECS, MAX_RUN_LOG_ENTRIES,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -473,40 +472,25 @@ async fn main() -> anyhow::Result<()> {
     let mut run_log_taps: HashMap<Uuid, Arc<executor::RunLogTap>> = HashMap::new();
     let mut run_log_streams: HashMap<Uuid, RunLogStreamHandle> = HashMap::new();
     let http = client::build(&config.token)?;
-    // A fresh server has no workspace until an administrator creates the first
-    // one in the console. That is a normal state: wait for it instead of
-    // exiting, so the agent container does not crash-loop during setup.
-    let workspace_ids = loop {
-        let ids = client::workspace_ids(&http, &config.server_url).await?;
-        let mut seen = HashSet::new();
-        anyhow::ensure!(
-            ids.len() <= MAX_AGENT_WORKSPACES
-                && ids
-                    .iter()
-                    .all(|id| valid_workspace_name(id) && seen.insert(id)),
-            "server returned invalid or duplicate workspace names"
-        );
-        if !ids.is_empty() {
-            break ids;
-        }
-        warn!(
-            server = %config.server_url,
-            "server has no workspace yet: waiting for an administrator to create one in the console"
-        );
-        tokio::time::sleep(Duration::from_secs(15)).await;
+    // A node binds to exactly one workspace declared at startup. If that
+    // workspace does not exist on the server, fail fast instead of waiting for
+    // someone to create it: a misconfigured node must never attach elsewhere.
+    let bound_workspace = config.workspace.clone();
+    let ids = client::workspace_ids(&http, &config.server_url).await?;
+    anyhow::ensure!(
+        ids.contains(&bound_workspace),
+        "workspace `{bound_workspace}` does not exist on the server (available: {ids:?})"
+    );
+    let mut workspace = Workspace {
+        id: Some(bound_workspace.clone()),
+        ..Workspace::default()
     };
-    let mut workspaces: Vec<_> = workspace_ids
-        .iter()
-        .map(|id| Workspace {
-            id: Some(id.clone()),
-            ..Workspace::default()
-        })
-        .collect();
     let agent_identity = config::load_or_create_agent_id(&config.data_dir)
         .await
         .map_err(|err| anyhow::anyhow!("cannot load or create agent identity: {err:#}"))?;
     let registration = AgentRegisterRequest {
         name: config.name.clone(),
+        workspace: bound_workspace.clone(),
         hostname: config::hostname(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
@@ -523,7 +507,7 @@ async fn main() -> anyhow::Result<()> {
         hostname = %registration.hostname,
         %agent_id,
         server = %config.server_url,
-        workspaces = workspace_ids.len(),
+        workspace = %bound_workspace,
         capacity = base_capacity,
         protocol = AGENT_PROTOCOL_VERSION,
         "agent started"
@@ -547,9 +531,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let (completed_tx, mut completed_rx) =
-        mpsc::channel::<(usize, TaskResultRequest)>(MAX_AGENT_ACTIVE_RUNS);
+        mpsc::channel::<TaskResultRequest>(MAX_AGENT_ACTIVE_RUNS);
     let mut running = 0usize;
-    let mut cursor = 0;
     let mut interval = Duration::from_secs(DEFAULT_AGENT_POLL_INTERVAL_SECS);
     let mut retry = Duration::from_secs(1);
     let mut next_poll = Instant::now();
@@ -593,19 +576,14 @@ async fn main() -> anyhow::Result<()> {
     });
 
     loop {
-        let pending: usize = workspaces
-            .iter()
-            .map(|workspace| workspace.results.len())
-            .sum();
+        let pending = workspace.results.len();
         if shutdown.is_some() && pending == 0 && running == 0 {
             break;
         }
         // A download in flight must not wait for the next poll: the result is
         // what the console shows. Re-check shortly and skip the contact below —
         // there is nothing to report until the download finishes.
-        let installing = workspaces
-            .iter()
-            .any(|workspace| workspace.installing.is_some());
+        let installing = workspace.installing.is_some();
         let due = if installing {
             Instant::now() + INSTALL_RECHECK
         } else {
@@ -624,11 +602,11 @@ async fn main() -> anyhow::Result<()> {
                 warn!(running, pending, "shutdown drain timed out");
                 break;
             }
-            Some((index, result)) = completed_rx.recv() => {
+            Some(result) = completed_rx.recv() => {
                 running -= 1;
-                workspaces[index].running.remove(&result.run_id);
+                workspace.running.remove(&result.run_id);
                 run_log_taps.remove(&result.run_id);
-                workspaces[index].results.push_back(result);
+                workspace.results.push_back(result);
                 flush_at.get_or_insert(Instant::now() + FLUSH_WINDOW);
                 continue;
             }
@@ -638,9 +616,7 @@ async fn main() -> anyhow::Result<()> {
         if installing {
             // Collect a finished download right away; the next iteration has
             // `installing = false` and reports the new state in its contact.
-            for workspace in workspaces.iter_mut() {
-                workspace.collect_install().await;
-            }
+            workspace.collect_install().await;
             // A version just became ready (or failed): report it now instead of
             // waiting for the next poll, which can be 25 s away.
             next_poll = Instant::now();
@@ -648,63 +624,57 @@ async fn main() -> anyhow::Result<()> {
         }
 
         let periodic = Instant::now() >= next_poll;
-        let order: Vec<_> = (0..workspaces.len())
-            .map(|i| (cursor + i) % workspaces.len())
-            .collect();
-        let mut result_count = 0;
+        workspace.collect_install().await;
+        let mut results = Vec::new();
         let mut result_bytes = 0;
-        let mut entries = Vec::with_capacity(workspaces.len());
-        for &index in &order {
-            let ws = &mut workspaces[index];
-            ws.collect_install().await;
-            let mut results = Vec::new();
-            for result in &ws.results {
-                if result_count == MAX_AGENT_BATCH_RESULTS {
-                    break;
-                }
-                let bytes = serde_json::to_vec(result)?.len();
-                if result_bytes + bytes > MAX_AGENT_BATCH_RESULT_BYTES {
-                    break;
-                }
-                result_bytes += bytes;
-                result_count += 1;
-                results.push(result.clone());
+        for result in &workspace.results {
+            if results.len() == MAX_AGENT_BATCH_RESULTS {
+                break;
             }
-            entries.push(WorkspaceContact {
-                workspace_id: ws.id.clone(),
-                active_run_ids: Some(
-                    ws.running
-                        .keys()
-                        .copied()
-                        .chain(ws.results.iter().map(|result| result.run_id))
-                        .collect(),
-                ),
-                results,
-                releases: AgentReleaseReport {
-                    ready_releases: supports_releases
-                        .then(|| ws.ready.iter().map(|(id, _)| id.clone()).collect()),
-                    failed_releases: supports_releases.then(|| {
-                        ws.failed
-                            .iter()
-                            .map(|failure| failure.commit.clone())
-                            .collect()
-                    }),
-                    // Same set as `failed_releases`, with the reason attached.
-                    release_errors: supports_releases.then(|| {
-                        ws.failed
-                            .iter()
-                            .map(|failure| (failure.commit.clone(), failure.error.clone()))
-                            .collect()
-                    }),
-                },
-            });
+            let bytes = serde_json::to_vec(result)?.len();
+            if result_bytes + bytes > MAX_AGENT_BATCH_RESULT_BYTES {
+                break;
+            }
+            result_bytes += bytes;
+            results.push(result.clone());
         }
+        let contact = WorkspaceContact {
+            workspace_id: bound_workspace.clone(),
+            active_run_ids: Some(
+                workspace
+                    .running
+                    .keys()
+                    .copied()
+                    .chain(workspace.results.iter().map(|result| result.run_id))
+                    .collect(),
+            ),
+            results,
+            releases: AgentReleaseReport {
+                ready_releases: supports_releases
+                    .then(|| workspace.ready.iter().map(|(id, _)| id.clone()).collect()),
+                failed_releases: supports_releases.then(|| {
+                    workspace
+                        .failed
+                        .iter()
+                        .map(|failure| failure.commit.clone())
+                        .collect()
+                }),
+                // Same set as `failed_releases`, with the reason attached.
+                release_errors: supports_releases.then(|| {
+                    workspace
+                        .failed
+                        .iter()
+                        .map(|failure| (failure.commit.clone(), failure.error.clone()))
+                        .collect()
+                }),
+            },
+        };
         let request = AgentContactRequest {
             supports_execution_options: true,
             long_poll: true,
             registration: registration.clone(),
             protocol_version: AGENT_PROTOCOL_VERSION,
-            agent_id: Some(agent_id),
+            agent_id,
             occupied_slots: Some(running + pending),
             // Lines travel on the dedicated stream, not on the contact payload.
             log_session: None,
@@ -714,18 +684,18 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 0
             },
-            workspaces: entries,
+            workspace: contact,
         };
         // A contact can stay open for the whole poll interval. When a run
         // finishes meanwhile, drop the request and resend right away so the
         // result reaches the server promptly.
         let response = tokio::select! {
             response = client::contact(&http, &config.server_url, &request) => Some(response),
-            Some((index, result)) = completed_rx.recv() => {
+            Some(result) = completed_rx.recv() => {
                 running -= 1;
-                workspaces[index].running.remove(&result.run_id);
+                workspace.running.remove(&result.run_id);
                 run_log_taps.remove(&result.run_id);
-                workspaces[index].results.push_back(result);
+                workspace.results.push_back(result);
                 flush_at = Some(Instant::now());
                 continue;
             }
@@ -793,110 +763,99 @@ async fn main() -> anyhow::Result<()> {
                 if (1..=MAX_AGENT_POLL_INTERVAL_SECS).contains(&response.poll_interval_secs) {
                     interval = Duration::from_secs(response.poll_interval_secs);
                 }
-                let replies = response.workspaces;
-                if replies.len() != order.len() {
+                let mut reply = response.workspace;
+                if reply.workspace_id != bound_workspace {
                     warn!(
-                        expected = order.len(),
-                        received = replies.len(),
-                        "server returned an unexpected number of workspace replies"
+                        expected = %bound_workspace,
+                        received = %reply.workspace_id,
+                        "dropping a workspace reply for a different workspace"
                     );
+                    reply.error = Some("workspace reply mismatch".into());
                 }
-                for (index, reply) in order.iter().copied().zip(replies) {
-                    let ws = &mut workspaces[index];
-                    if ws.id.as_ref().is_some_and(|id| id != &reply.workspace_id) {
-                        warn!(
-                            expected = ?ws.id,
-                            received = %reply.workspace_id,
-                            "dropping a workspace reply for a different workspace"
-                        );
-                        continue;
+                let ws = &mut workspace;
+                if let Some(error) = &reply.error {
+                    warn!(workspace = %reply.workspace_id, %error, "workspace report failed");
+                }
+                for receipt in reply.results.iter() {
+                    if let Some(error) = &receipt.error {
+                        warn!(run = %receipt.run_id, %error, "result submission failed");
                     }
-                    if let Some(error) = &reply.error {
-                        warn!(workspace = %reply.workspace_id, %error, "workspace report failed");
+                    if receipt.final_receipt {
+                        ws.results.retain(|result| result.run_id != receipt.run_id);
+                    } else {
+                        transient = true;
                     }
-                    for receipt in reply.results.iter() {
-                        if let Some(error) = &receipt.error {
-                            warn!(run = %receipt.run_id, %error, "result submission failed");
-                        }
-                        if receipt.final_receipt {
-                            ws.results.retain(|result| result.run_id != receipt.run_id);
-                        } else {
-                            transient = true;
-                        }
+                }
+                for run_id in &reply.cancelled_run_ids {
+                    if let Some(run) = ws.running.get(run_id) {
+                        let _ = run.stop.send(true);
                     }
-                    for run_id in &reply.cancelled_run_ids {
-                        if let Some(run) = ws.running.get(run_id) {
-                            let _ = run.stop.send(true);
-                        }
+                }
+                if reply.error.is_none() && leased < request.capacity {
+                    ws.pending_release.clone_from(&reply.poll.pending_release);
+                }
+                for task in std::mem::take(&mut reply.poll.tasks) {
+                    if leased >= request.capacity {
+                        break;
                     }
-                    if reply.error.is_none() && leased < request.capacity {
-                        ws.pending_release.clone_from(&reply.poll.pending_release);
+                    leased += 1;
+                    running += 1;
+                    let (stop_tx, stop_rx) = watch::channel(false);
+                    ws.running.insert(
+                        task.run_id,
+                        RunningRun {
+                            release_commit: task
+                                .released_script
+                                .as_ref()
+                                .map(|script| script.commit.clone()),
+                            stop: stop_tx,
+                        },
+                    );
+                    let tx = completed_tx.clone();
+                    let release = task.released_script.as_ref().and_then(|script| {
+                        ws.ready
+                            .iter()
+                            .find(|(id, _)| id == &script.commit)
+                            .map(|(_, path)| path.clone())
+                    });
+                    let log_capture = response.log_capture;
+                    let tap = executor::RunLogTap::new();
+                    run_log_taps.insert(task.run_id, Arc::clone(&tap));
+                    tokio::spawn(async move {
+                        let result = executor::execute_managed(
+                            agent_id,
+                            &task,
+                            release.as_deref(),
+                            log_capture,
+                            Some(tap),
+                            stop_rx,
+                        )
+                        .await;
+                        let _ = tx.send(result).await;
+                    });
+                }
+                if supports_releases && reply.error.is_none() && shutdown.is_none() {
+                    if let Err(err) = ws
+                        .prune_releases(
+                            &config,
+                            reply.poll.current_release.as_deref(),
+                            release_retention_count,
+                        )
+                        .await
+                    {
+                        warn!(workspace = %reply.workspace_id, error = %err, "script cache cleanup failed");
                     }
-                    let mut reply = reply;
-                    for task in std::mem::take(&mut reply.poll.tasks) {
-                        if leased >= request.capacity {
-                            break;
-                        }
-                        leased += 1;
-                        running += 1;
-                        let (stop_tx, stop_rx) = watch::channel(false);
-                        ws.running.insert(
-                            task.run_id,
-                            RunningRun {
-                                release_commit: task
-                                    .released_script
-                                    .as_ref()
-                                    .map(|script| script.commit.clone()),
-                                stop: stop_tx,
-                            },
-                        );
-                        let tx = completed_tx.clone();
-                        let release = task.released_script.as_ref().and_then(|script| {
-                            ws.ready
-                                .iter()
-                                .find(|(id, _)| id == &script.commit)
-                                .map(|(_, path)| path.clone())
-                        });
-                        let log_capture = response.log_capture;
-                        let tap = executor::RunLogTap::new();
-                        run_log_taps.insert(task.run_id, Arc::clone(&tap));
-                        tokio::spawn(async move {
-                            let result = executor::execute_managed(
-                                agent_id,
-                                &task,
-                                release.as_deref(),
-                                log_capture,
-                                Some(tap),
-                                stop_rx,
-                            )
-                            .await;
-                            let _ = tx.send((index, result)).await;
-                        });
-                    }
-                    if supports_releases && reply.error.is_none() && shutdown.is_none() {
-                        if let Err(err) = ws
-                            .prune_releases(
-                                &config,
-                                reply.poll.current_release.as_deref(),
-                                release_retention_count,
-                            )
-                            .await
-                        {
-                            warn!(workspace = %reply.workspace_id, error = %err, "script cache cleanup failed");
-                        }
-                        ws.schedule_install(&http, &config, &reply, release_retention_count > 0);
-                    } else if let Some(reason) = unsupported {
-                        if reply.error.is_none() {
-                            ws.warn_unsupported_release(reason, &reply);
-                        }
+                    ws.schedule_install(&http, &config, &reply, release_retention_count > 0);
+                } else if let Some(reason) = unsupported {
+                    if reply.error.is_none() {
+                        ws.warn_unsupported_release(reason, &reply);
                     }
                 }
                 if periodic {
-                    cursor = (cursor + 1) % workspaces.len();
                     next_poll = Instant::now() + interval;
                 }
                 next_request = Instant::now();
-                let remaining: usize = workspaces.iter().map(|ws| ws.results.len()).sum();
+                let remaining = workspace.results.len();
                 // If no results were acknowledged, don't spin on a failing workspace.
                 flush_at = (remaining > 0).then(|| {
                     Instant::now()
@@ -908,9 +867,7 @@ async fn main() -> anyhow::Result<()> {
                 });
                 if shutdown.is_none()
                     && capacity > running + remaining
-                    && workspaces
-                        .iter()
-                        .all(|workspace| workspace.installing.is_none())
+                    && workspace.installing.is_none()
                 {
                     // Keep one long-poll request outstanding whenever the node
                     // has a free slot; the server returns as soon as work arrives.

@@ -207,6 +207,7 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | `CS_AGENT_TOKEN`                         | `dev-agent-token-change-me` | Replace with the same random token as the server                         |
 | `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent data root: release cache and node identity id; must survive restarts |
 | `CS_AGENT_NAME`                          | hostname                    | Agent name, and its identity: the agent persists an id under `CS_DATA_DIR`; same name with a different id fails at startup |
+| `CS_AGENT_WORKSPACE`                     | none (required)             | Workspace name this node binds to; must already exist on the server, or startup fails |
 | `CS_AGENT_CAPACITY`                      | `8`                         | Startup concurrency capacity (1–256)                                     |
 | `CS_AGENT_LOG`                           | `info`                      | Agent only; tracing filter, `RUST_LOG` has no effect                     |
 | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | Hosts allowed to serve release sync over plain HTTP; `*` trusts any host |
@@ -234,9 +235,9 @@ in `.env` or as a command prefix both work.
 - **Console accounts**: the built-in administrator comes from `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD`. Admins can
   create users and grant read-only or read-write access plus workspace, agent and label scopes.
   Workspace and agent scoping filters visibility; it is not an execution sandbox.
-- **Multiple workspaces**: administrators create workspaces in **Management node → Workspaces** with a
+- **Multiple workspaces**: administrators create workspaces in **Administration → Workspaces** with a
   unique name plus a script directory; the server checks that the path exists. Jobs, scripts and runs
-  are isolated per workspace; an agent registers one global node identity and discovers every workspace.
+  are isolated per workspace. Each node binds to exactly one workspace via `CS_AGENT_WORKSPACE` and exits at startup if it does not exist; the console and script releases only apply to the current workspace.
 - **Script management**: create, edit and delete scripts and directories. Deleting a directory also
   removes its scripts and subdirectories; the confirmation shows the counts first. Only users with
   write access can delete.
@@ -280,12 +281,15 @@ in `.env` or as a command prefix both work.
   the result or the process exits; the archived "Output" tab remains the record of what happened. All
   three log panels show local timestamps as `2026/12/02 15:39:07`.
 - **Run history**: split into scheduled, resident and workflow tabs; the page heading and app-bar title
-  follow the selected tab, as do the settings tabs (users / general / server node). Users with write
+  follow the selected tab, as do the settings tabs (users / workspaces / general / client nodes / server node). Users with write
   access can delete finished runs and their archived logs from the "Actions" column; queued and running
   runs must finish or be canceled first.
 - **Agent management**: admins can pause/resume task acceptance, adjust capacity, and clean up retired
   offline agents.
-- **Control-plane node**: "Settings → Server node" lists the control-plane process the way agents are
+- **Client nodes**: "Administration → Client nodes" lists every execution node bound across all
+  workspaces together with its workspace, independent of the workspace selector, refreshed every 30
+  seconds; the icon in the "Logs" column opens the node's own runtime log.
+- **Control-plane node**: "Administration → Server node" lists the control-plane process the way agents are
   listed — hostname, listen address, status, start time and uptime, version, workspace count, online
   agents, and running/queued run counts — refreshed every 30 seconds. The icon in the "Log" column
   opens its own runtime log (memory only, last 2000 lines, cleared on restart).

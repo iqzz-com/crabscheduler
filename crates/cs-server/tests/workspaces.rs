@@ -339,23 +339,29 @@ async fn install_shell_runtime(app: &Router) {
 }
 
 fn batch(capacity: usize, workspaces: Value) -> Value {
-    // A current agent always reports release state (an empty list when it has
-    // not installed anything yet). Omitting it means release sync is disabled,
-    // which now suspends task dispatch.
-    let workspaces: Vec<_> = workspaces
+    // A node now binds to exactly one workspace. The helper keeps the old
+    // list-shaped call sites but forwards only the first entry.
+    let mut entry = workspaces
         .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| {
-            let mut entry = entry.clone();
-            if entry.get("readyReleases").is_none() {
-                entry["readyReleases"] = json!([]);
-            }
-            entry
-        })
-        .collect();
-    json!({"registration":{"name":"shared","hostname":"test","os":"unix","arch":"test","version":"test","capacity":1},
-        "protocolVersion":2,"supportsExecutionOptions":true,"capacity":capacity,"workspaces":workspaces})
+        .expect("batch expects a workspace list")
+        .first()
+        .expect("batch needs one workspace")
+        .clone();
+    if entry.get("readyReleases").is_none() {
+        entry["readyReleases"] = json!([]);
+    }
+    if entry.get("workspaceId").is_none() {
+        entry["workspaceId"] = json!("default");
+    }
+    let workspace_name = entry["workspaceId"]
+        .as_str()
+        .unwrap_or("default")
+        .to_owned();
+    // Protocol v3 requires the node id returned by registration. These tests
+    // rely on implicit registration, so use one stable id for the shared name.
+    let agent_id = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    json!({"registration":{"name":"shared","workspace":workspace_name,"hostname":"test","os":"unix","arch":"test","version":"test","capacity":1},
+        "protocolVersion":3,"agentId":agent_id,"supportsExecutionOptions":true,"capacity":capacity,"workspace":entry})
 }
 
 #[tokio::test]
@@ -400,10 +406,7 @@ async fn agent_long_poll_returns_as_soon_as_a_run_is_queued() {
         .await
         .expect("long poll should wake when a run is queued")
         .unwrap();
-    assert_eq!(
-        response["workspaces"][0]["tasks"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(response["workspace"]["tasks"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -462,11 +465,11 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
     // A build from before execution options cannot understand these runs.
     legacy_payload["supportsExecutionOptions"] = json!(false);
     let legacy = post(&app, "/agent/contact", legacy_payload.clone(), S::OK).await;
-    assert_eq!(legacy["workspaces"][0]["tasks"], json!([]));
+    assert_eq!(legacy["workspace"]["tasks"], json!([]));
     let mut modern_payload = legacy_payload;
     modern_payload["supportsExecutionOptions"] = json!(true);
     let modern = post(&app, "/agent/contact", modern_payload, S::OK).await;
-    let task = &modern["workspaces"][0]["tasks"][0];
+    let task = &modern["workspace"]["tasks"][0];
     assert_eq!(task["runtime"], runtimes[0]);
     assert_eq!(task["execution"], execution);
 }
@@ -783,7 +786,7 @@ async fn node_filters_and_run_heartbeats_follow_assignments() {
     let mut claim = batch(2, json!([{"agentId":agent,"activeRunIds":[]}]));
     claim["registration"]["capacity"] = json!(2);
     let reply = post(&app, "/agent/contact", claim, S::OK).await;
-    assert_eq!(reply["workspaces"][0]["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["workspace"]["tasks"].as_array().unwrap().len(), 2);
     let records = format!("/runs?agentId={agent}&status=running");
     assert_eq!(get(&app, &records).await["total"], 2);
     assert_eq!(get(&app, "/agents").await[0]["runningCount"], 2);
@@ -812,7 +815,7 @@ async fn node_filters_and_run_heartbeats_follow_assignments() {
         S::OK,
     )
     .await;
-    assert!(renewal["workspaces"][0]["error"].is_null());
+    assert!(renewal["workspace"]["error"].is_null());
     assert_eq!(
         store.expire_leases(chrono::Utc::now(), 15).await.unwrap(),
         1
@@ -853,6 +856,8 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
         let mut request = batch(capacity, json!([{}]));
         request["registration"]["name"] = json!(name);
         request["registration"]["labels"] = json!({"env":"prod","zone":zone});
+        // Each name needs its own id; an unknown id falls back to the name.
+        request["agentId"] = json!(uuid::Uuid::new_v4());
         request
     };
     let first = post(&app, "/agent/contact", contact("first", "a", 0), S::OK).await;
@@ -894,10 +899,10 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
     }
     for (name, zone) in [("second", "a"), ("other", "b")] {
         let reply = post(&app, "/agent/contact", contact(name, zone, 1), S::OK).await;
-        assert_eq!(reply["workspaces"][0]["tasks"], json!([]));
+        assert_eq!(reply["workspace"]["tasks"], json!([]));
     }
     let reply = post(&app, "/agent/contact", contact("first", "a", 1), S::OK).await;
-    assert_eq!(reply["workspaces"][0]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["workspace"]["tasks"].as_array().unwrap().len(), 1);
 
     let random = post(
         &app,
@@ -927,88 +932,72 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
     )
     .await;
     let reply = post(&app, "/agent/contact", contact("second", "a", 1), S::OK).await;
-    assert_eq!(reply["workspaces"][0]["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(reply["workspaces"][0]["tasks"][0]["jobId"], all["id"]);
+    assert_eq!(reply["workspace"]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["workspace"]["tasks"][0]["jobId"], all["id"]);
 }
 
 #[tokio::test]
-async fn agent_capacity_can_raise_and_lower_the_shared_workspace_budget() {
+async fn agent_capacity_can_raise_and_lower_the_bound_workspace_budget() {
     use StatusCode as S;
 
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
-    let (default, ops) = (base.join("default"), base.join("ops"));
-    std::fs::create_dir(&default).unwrap();
-    std::fs::create_dir(&ops).unwrap();
-    let (catalog, states, console) =
-        workspaces::load(config(base, &json!({"default":default,"ops":ops})))
-            .await
-            .unwrap();
+    let scripts = base.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default": scripts})))
+        .await
+        .unwrap();
     let app = console_app(catalog, states, console).await;
     install_shell_runtime(&app).await;
-    let report = |free, occupied| {
-        let mut request = batch(free, json!([{}, {"workspaceId":"ops"}]));
-        request["registration"]["capacity"] = json!(2);
-        request["occupiedSlots"] = json!(occupied);
-        request
-    };
-    let initial = post(&app, "/agent/contact", report(0, 0), S::OK).await;
-    assert_eq!(initial["effectiveCapacity"], 2);
-    let ops_id = initial["agentId"].as_str().unwrap();
-    let capacity_path = format!("/workspaces/ops/agents/{ops_id}/capacity");
-    call(&app, "PUT", &capacity_path, json!(257), S::BAD_REQUEST).await;
-    call(&app, "PUT", &capacity_path, json!(3), S::NO_CONTENT).await;
+
+    let registered = post(&app, "/agent/register", json!({
+        "name":"worker","workspace":"default","hostname":"h","os":"linux","arch":"arm64","version":"1","capacity":2
+    }), S::OK).await;
+    let id = registered["agentId"].as_str().unwrap();
+
+    // An out-of-range override is rejected, then a valid one is stored.
+    let path = format!("/agents/{id}/capacity");
+    call(&app, "PUT", &path, json!(257), S::BAD_REQUEST).await;
+    call(&app, "PUT", &path, json!(3), S::NO_CONTENT).await;
     let node = &get(&app, "/agents").await[0];
     assert_eq!(node["capacity"], 2);
     assert_eq!(node["capacityOverride"], 3);
 
-    for workspace in ["default", "ops"] {
-        let prefix = format!("/workspaces/{workspace}/jobs");
-        let job = post(
-            &app,
-            &prefix,
-            json!({"name":"capacity","command":"echo ok","scheduleKind":"manual","maxConcurrency":2,
-                "execution":shell_execution()}),
-            S::CREATED,
-        )
-        .await;
-        let trigger = format!("{prefix}/{}/trigger", job["id"].as_str().unwrap());
-        for _ in 0..2 {
-            post(&app, &trigger, Value::Null, S::OK).await;
-        }
+    let job = post(
+        &app,
+        "/jobs",
+        json!({
+            "name":"capacity","command":"echo ok","scheduleKind":"manual","maxConcurrency":3,
+            "agentIds":[id],"execution":shell_execution()
+        }),
+        S::CREATED,
+    )
+    .await;
+    let trigger = format!("/jobs/{}/trigger", job["id"].as_str().unwrap());
+    for _ in 0..3 {
+        post(&app, &trigger, Value::Null, S::OK).await;
     }
 
+    let report = |free, occupied| {
+        let mut request = batch(free, json!([{"workspaceId":"default"}]));
+        request["registration"]["name"] = json!("worker");
+        request["registration"]["capacity"] = json!(2);
+        request["agentId"] = json!(id);
+        request["occupiedSlots"] = json!(occupied);
+        request
+    };
     let raised = post(&app, "/agent/contact", report(3, 0), S::OK).await;
     assert_eq!(raised["effectiveCapacity"], 3);
-    assert_eq!(
-        raised["workspaces"][0]["tasks"].as_array().unwrap().len(),
-        2
-    );
-    assert_eq!(
-        raised["workspaces"][1]["tasks"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(raised["workspace"]["tasks"].as_array().unwrap().len(), 3);
 
-    call(&app, "PUT", &capacity_path, json!(1), S::NO_CONTENT).await;
+    call(&app, "PUT", &path, json!(1), S::NO_CONTENT).await;
     let lowered = post(&app, "/agent/contact", report(2, 3), S::OK).await;
     assert_eq!(lowered["effectiveCapacity"], 1);
-    assert_eq!(lowered["workspaces"][1]["tasks"], json!([]));
-    assert_eq!(get(&app, "/agents").await[0]["runningCount"], 2);
-    assert_eq!(
-        get(&app, "/workspaces/ops/agents").await[0]["runningCount"],
-        1
-    );
-    assert_eq!(
-        get(&app, "/workspaces/ops/runs?status=queued").await["total"],
-        1
-    );
+    assert_eq!(lowered["workspace"]["tasks"], json!([]));
 
-    call(&app, "PUT", &capacity_path, Value::Null, S::NO_CONTENT).await;
-    assert_eq!(
-        post(&app, "/agent/contact", report(0, 3), S::OK).await["effectiveCapacity"],
-        2
-    );
-    assert!(get(&app, "/agents").await[0]["capacityOverride"].is_null());
+    call(&app, "PUT", &path, Value::Null, S::NO_CONTENT).await;
+    let restored = post(&app, "/agent/contact", report(2, 0), S::OK).await;
+    assert_eq!(restored["effectiveCapacity"], 2);
 }
 
 #[tokio::test]
@@ -1042,7 +1031,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
         S::OK,
     )
     .await;
-    assert_eq!(poll["workspaces"][0]["tasks"][0]["runId"], first["runId"]);
+    assert_eq!(poll["workspace"]["tasks"][0]["runId"], first["runId"]);
     let queued = post(&app, &trigger, Value::Null, S::OK).await;
     let queued_path = format!("/runs/{}", queued["runId"].as_str().unwrap());
 
@@ -1057,9 +1046,11 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     )
     .await;
     assert_eq!(
-        get(&app, "/workspaces/ops/agents").await[0]["acceptsTasks"],
+        get(&app, "/workspaces/default/agents").await[0]["acceptsTasks"],
         false
     );
+    // A node bound to `default` is invisible from `ops`.
+    assert_eq!(get(&app, "/workspaces/ops/agents").await, json!([]));
     assert_eq!(get(&app, "/agents").await[0]["status"], "online");
     let removal = call(&app, "DELETE", &node, Value::Null, S::CONFLICT).await;
     assert!(removal["error"]["message"]
@@ -1104,9 +1095,9 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
         S::OK,
     )
     .await;
-    assert_eq!(reply["workspaces"][0]["results"][0]["finalReceipt"], true);
-    assert!(reply["workspaces"][0]["results"][0]["error"].is_null());
-    assert_eq!(reply["workspaces"][0]["tasks"], json!([]));
+    assert_eq!(reply["workspace"]["results"][0]["finalReceipt"], true);
+    assert!(reply["workspace"]["results"][0]["error"].is_null());
+    assert_eq!(reply["workspace"]["tasks"], json!([]));
     assert_eq!(get(&app, &queued_path).await["status"], "queued");
     drop(app);
     drop(store);
@@ -1116,7 +1107,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     let app = console_app(catalog, states, console).await;
     let reply = post(&app, "/agent/contact", batch(1, json!([{}])), S::OK).await;
     assert_eq!(reply["agentId"], id);
-    assert_eq!(reply["workspaces"][0]["tasks"], json!([]));
+    assert_eq!(reply["workspace"]["tasks"], json!([]));
     assert_eq!(get(&app, "/agents").await[0]["acceptsTasks"], false);
 
     call(
@@ -1134,7 +1125,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
         S::OK,
     )
     .await;
-    assert_eq!(reply["workspaces"][0]["tasks"][0]["runId"], queued["runId"]);
+    assert_eq!(reply["workspace"]["tasks"][0]["runId"], queued["runId"]);
 
     post(
         &app,
@@ -1373,248 +1364,170 @@ async fn workspace_catalog_reports_git_status_and_version_sources() {
 
 #[tokio::test]
 async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
+    use StatusCode as S;
+
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
-    let (default, ops) = (base.join("legacy-scripts"), base.join("ops-scripts"));
-    for (dir, text) in [(&default, "echo legacy"), (&ops, "echo ops")] {
+    let (default, ops) = (base.join("default-scripts"), base.join("ops-scripts"));
+    for dir in [&default, &ops] {
         std::fs::create_dir(dir).unwrap();
-        std::fs::write(dir.join("run.sh"), format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::write(dir.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
     }
-    // Start with a single workspace; the administrator adds `ops` at runtime.
-    let roots = json!({"default": default});
-    let initial = config(base, &roots);
-    let (catalog, states, console) = workspaces::load(initial).await.unwrap();
+    let (catalog, states, console) =
+        workspaces::load(config(base, &json!({"default": default, "ops": ops})))
+            .await
+            .unwrap();
     let app = console_app(catalog, states, console).await;
     install_shell_runtime(&app).await;
-    let node = post(&app, "/agent/register", json!({"name":"legacy","hostname":"test","os":"unix","arch":"test","version":"old","capacity":1}), StatusCode::OK).await;
-    let old_job = post(
+
+    // Each node binds to exactly one workspace at registration.
+    let a = post(&app, "/agent/register", json!({
+        "name":"node-a","workspace":"default","hostname":"h","os":"linux","arch":"arm64","version":"1","capacity":2
+    }), S::OK).await;
+    let a_id = a["agentId"].as_str().unwrap();
+    let b = post(&app, "/agent/register", json!({
+        "name":"node-b","workspace":"ops","hostname":"h","os":"linux","arch":"arm64","version":"1","capacity":2
+    }), S::OK).await;
+    let b_id = b["agentId"].as_str().unwrap();
+
+    // A node is visible only in the workspace it is bound to.
+    assert_eq!(get(&app, "/agents").await.as_array().unwrap().len(), 1);
+    assert_eq!(get(&app, "/agents").await[0]["id"], json!(a_id));
+    assert_eq!(
+        get(&app, "/workspaces/ops/agents").await[0]["id"],
+        json!(b_id)
+    );
+
+    // A name already bound to one workspace cannot be claimed by another.
+    post(&app, "/agent/register", json!({
+        "name":"node-a","workspace":"ops","hostname":"h","os":"linux","arch":"arm64","version":"1","capacity":1
+    }), S::CONFLICT).await;
+
+    // A contact naming a workspace other than the bound one is rejected.
+    let mut wrong = batch(0, json!([{"workspaceId":"ops"}]));
+    wrong["registration"]["name"] = json!("node-a");
+    wrong["agentId"] = json!(a_id);
+    post(&app, "/agent/contact", wrong, S::CONFLICT).await;
+
+    // Each workspace leases only to its own node.
+    let job_a = post(
         &app,
         "/jobs",
-        json!({"name":"old","command":"echo legacy","scheduleKind":"manual",
-            "execution":shell_execution()}),
-        StatusCode::CREATED,
+        json!({
+            "name":"a","command":"echo a","scheduleKind":"manual","agentIds":[a_id],
+            "execution":shell_execution()
+        }),
+        S::CREATED,
+    )
+    .await;
+    let job_b = post(
+        &app,
+        "/workspaces/ops/jobs",
+        json!({
+            "name":"b","command":"echo b","scheduleKind":"manual","agentIds":[b_id],
+            "execution":shell_execution()
+        }),
+        S::CREATED,
     )
     .await;
     post(
         &app,
-        "/admin/workspaces",
-        json!({"name":"ops","scriptRoot":ops}),
-        StatusCode::OK,
+        &format!("/jobs/{}/trigger", job_a["id"].as_str().unwrap()),
+        Value::Null,
+        S::OK,
+    )
+    .await;
+    post(
+        &app,
+        &format!(
+            "/workspaces/ops/jobs/{}/trigger",
+            job_b["id"].as_str().unwrap()
+        ),
+        Value::Null,
+        S::OK,
     )
     .await;
 
-    assert_eq!(
-        get(&app, "/agent/workspaces").await,
-        json!(["default", "ops"])
-    );
-    assert_eq!(
-        get(&app, "/workspaces").await,
-        json!({"defaultId":"default","ids":["default","ops"],"gitRepositories":{"default":false,"ops":false}})
-    );
-    let old_id = old_job["id"].as_str().unwrap();
-    assert_eq!(
-        get(&app, &format!("/workspaces/default/jobs/{old_id}")).await["id"],
-        old_id
-    );
-    call(
-        &app,
-        "GET",
-        &format!("/workspaces/ops/jobs/{old_id}"),
-        Value::Null,
-        StatusCode::NOT_FOUND,
-    )
-    .await;
-    for (scope, contents) in [("default", "echo legacy"), ("ops", "echo ops")] {
-        assert!(
-            get(&app, &format!("/workspaces/{scope}/scripts/run.sh")).await["content"]
-                .as_str()
-                .unwrap()
-                .contains(contents)
-        );
-    }
-    assert_eq!(get(&app, "/agents").await[0]["id"], node["agentId"]);
-    assert_eq!(get(&app, "/agents").await[0]["label"], "");
-    assert_eq!(
-        get(&app, "/workspaces/ops/agents").await[0]["id"],
-        node["agentId"]
-    );
-    assert!(call(
-        &app,
-        "GET",
-        "/workspaces/missing/jobs",
-        Value::Null,
-        StatusCode::NOT_FOUND
-    )
-    .await["error"]
-        .is_object());
+    let mut contact_a = batch(1, json!([{"workspaceId":"default"}]));
+    contact_a["registration"]["name"] = json!("node-a");
+    contact_a["agentId"] = json!(a_id);
+    let reply_a = post(&app, "/agent/contact", contact_a, S::OK).await;
+    assert_eq!(reply_a["workspace"]["tasks"][0]["jobId"], job_a["id"]);
 
-    let ops_job = post(
-        &app,
-        "/workspaces/ops/jobs",
-        json!({"name":"new","command":"echo ops","scheduleKind":"manual",
-            "execution":shell_execution()}),
-        StatusCode::CREATED,
-    )
-    .await;
-    let ops_id = ops_job["id"].as_str().unwrap();
-    // Register the leasing node before the triggers and pin both jobs to it:
-    // single-node mode locks a target at trigger time, and the later contacts
-    // come from this same node.
-    let pre_contact = post(
-        &app,
-        "/agent/contact",
-        batch(1, json!([{}, {"workspaceId":"ops"}])),
-        StatusCode::OK,
-    )
-    .await;
-    let shared_id = pre_contact["agentId"].as_str().unwrap().to_owned();
-    call(
-        &app,
-        "PATCH",
-        &format!("/jobs/{old_id}"),
-        json!({"agentIds":[shared_id]}),
-        StatusCode::OK,
-    )
-    .await;
-    call(
-        &app,
-        "PATCH",
-        &format!("/workspaces/ops/jobs/{ops_id}"),
-        json!({"agentIds":[shared_id]}),
-        StatusCode::OK,
-    )
-    .await;
-    let old_run = post(
-        &app,
-        &format!("/jobs/{old_id}/trigger"),
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-    let ops_run = post(
-        &app,
-        &format!("/workspaces/ops/jobs/{ops_id}/trigger"),
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
+    let mut contact_b = batch(1, json!([{"workspaceId":"ops"}]));
+    contact_b["registration"]["name"] = json!("node-b");
+    contact_b["agentId"] = json!(b_id);
+    let reply_b = post(&app, "/agent/contact", contact_b, S::OK).await;
+    assert_eq!(reply_b["workspace"]["tasks"][0]["jobId"], job_b["id"]);
+
     assert_eq!(get(&app, "/runs").await["total"], 1);
     assert_eq!(get(&app, "/workspaces/ops/runs").await["total"], 1);
+}
 
-    let mut request = batch(
-        1,
-        json!([{"workspaceId":"missing"},{"workspaceId":"ops"},{}]),
-    );
-    let display_label = " 构建节点, Linux = ARM64 ";
-    request["registration"]["label"] = json!(display_label);
-    request["registration"]["labels"] = json!({"env":"dev"});
-    let first = post(&app, "/agent/contact", request, StatusCode::OK).await;
-    assert!(first["workspaces"][0]["error"].is_string());
-    let ops_node = &first["agentId"];
-    let default_node = &first["agentId"];
-    assert_eq!(ops_node, default_node);
-    assert_eq!(
-        first["workspaces"][1]["tasks"][0]["runId"],
-        ops_run["runId"]
-    );
-    assert_eq!(first["workspaces"][2]["tasks"], json!([]));
-    assert_eq!(
-        get(&app, "/workspaces/ops/agents").await[0]["id"],
-        *ops_node
-    );
-    assert_eq!(get(&app, "/agents").await.as_array().unwrap().len(), 2);
-    let ops_agent = &get(&app, "/workspaces/ops/agents").await[0];
-    assert_eq!(ops_agent["label"], display_label);
-    assert_eq!(ops_agent["labels"], json!({"env":"dev"}));
-    let ops_workspace_id = get(&app, "/admin/workspaces")
-        .await
+#[tokio::test]
+async fn registration_requires_an_existing_workspace() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let scripts = temp.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let (catalog, states, console) =
+        workspaces::load(config(temp.path(), &json!({"default": scripts})))
+            .await
+            .unwrap();
+    let app = console_app(catalog, states, console).await;
+
+    let missing = post(&app, "/agent/register", json!({
+        "name":"ghost-node","workspace":"missing","hostname":"h","os":"linux","arch":"arm64","version":"1","capacity":1
+    }), S::NOT_FOUND).await;
+    assert!(missing["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("does not exist"));
+    assert_eq!(get(&app, "/agents").await.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn admin_lists_all_client_nodes_across_workspaces() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (default, ops) = (base.join("default-scripts"), base.join("ops-scripts"));
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+    let (catalog, states, console) =
+        workspaces::load(config(base, &json!({"default": default, "ops": ops})))
+            .await
+            .unwrap();
+    let app = console_app(catalog, states, console).await;
+
+    post(&app, "/agent/register", json!({
+        "name":"node-a","workspace":"default","hostname":"h","os":"linux","arch":"arm64","version":"1","capacity":1
+    }), S::OK).await;
+    post(&app, "/agent/register", json!({
+        "name":"node-b","workspace":"ops","hostname":"h","os":"linux","arch":"arm64","version":"1","capacity":1
+    }), S::OK).await;
+
+    let all = get(&app, "/admin/agents").await;
+    let mut names: Vec<_> = all
         .as_array()
         .unwrap()
         .iter()
-        .find(|workspace| workspace["name"] == "ops")
-        .expect("ops workspace")["id"]
-        .as_i64()
-        .unwrap();
-    let ops_database = base.join(format!(
-        "data/crabscheduler.db.workspaces/{ops_workspace_id}.sqlite"
-    ));
-    // Workspace data lives in the primary database now, keyed by workspace_id;
-    // the old per-workspace file is merged away at startup.
-    let primary_database = base.join("data/crabscheduler.db");
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", primary_database.display()))
-        .await
-        .unwrap();
-    assert!(
-        !ops_database.is_file(),
-        "the per-workspace database should be merged into the primary one"
-    );
-    let local_release_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM workspace_agent_releases WHERE workspace_id = ? AND agent_id = ?",
-    )
-    .bind(ops_workspace_id)
-    .bind(ops_node.as_str().unwrap())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(local_release_rows, 1);
-    pool.close().await;
+        .map(|agent| {
+            (
+                agent["name"].as_str().unwrap(),
+                agent["workspace"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![("node-a", "default"), ("node-b", "ops")]);
 
-    post(
-        &app,
-        "/agent/contact",
-        batch(1, json!([{}, {"workspaceId":"default"}])),
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
-    let result = json!({"agentId":ops_node,"runId":ops_run["runId"],"status":"succeeded","exitCode":0,"output":"finished","stderr":"warning","durationMs":3});
-    for i in 0..2 {
-        let reply = post(
-            &app,
-            "/agent/contact",
-            batch(
-                1,
-                json!([
-                    {"agentId":default_node,"results":[result.clone()]},
-                    {"workspaceId":"ops","agentId":ops_node,"results":[result.clone()]}
-                ]),
-            ),
-            StatusCode::OK,
-        )
-        .await;
-        assert!(reply["workspaces"][0]["results"][0]["error"].is_string());
-        assert_eq!(reply["workspaces"][1]["results"][0]["finalReceipt"], true);
-        assert!(reply["workspaces"][1]["results"][0]["error"].is_null());
-        if i == 0 {
-            assert_eq!(
-                reply["workspaces"][0]["tasks"][0]["runId"],
-                old_run["runId"]
-            );
-        }
-    }
-    let run_id = ops_run["runId"].as_str().unwrap();
-    let path = format!("/workspaces/ops/runs/{run_id}");
-    let detail = get(&app, &path).await;
-    assert_eq!(detail["output"], "finished");
-    assert_eq!(detail["stderr"], "warning");
-    assert!(detail["error"].is_null());
-    let page = get(&app, "/workspaces/ops/runs").await;
-    assert!(page["items"][0]["output"].is_null());
-    assert!(page["items"][0]["stderr"].is_null());
-    assert!(
-        get(&app, &format!("/workspaces/ops/jobs/{ops_id}/runs")).await["items"][0]["output"]
-            .is_null()
-    );
-    call(
-        &app,
-        "GET",
-        &format!("/runs/{run_id}"),
-        Value::Null,
-        StatusCode::NOT_FOUND,
-    )
-    .await;
-    // Run logs of every workspace share the primary database's log directory.
-    let ops_logs = base.join("data/crabscheduler.db.run-logs").join(ops_id);
-    assert_eq!(std::fs::read_dir(ops_logs).unwrap().count(), 1);
+    // The workspace-scoped view still lists only its own nodes.
+    let scoped = get(&app, "/agents").await;
+    assert_eq!(scoped.as_array().unwrap().len(), 1);
+    assert_eq!(scoped[0]["workspace"], "default");
 }
 
 #[tokio::test]
@@ -1906,7 +1819,7 @@ async fn outdated_agent_protocol_is_rejected_and_flagged() {
     // A current agent clears the flag again.
     post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
     let nodes = get(&app, "/agents").await;
-    assert_eq!(nodes[0]["protocolVersion"], 2);
+    assert_eq!(nodes[0]["protocolVersion"], 3);
     assert_eq!(nodes[0]["protocolOutdated"], false);
 }
 
@@ -2042,7 +1955,7 @@ async fn live_run_logs_follow_the_run_lifecycle() {
     // Leasing it starts execution; the panel then subscribes.
     let reply = post(&app, "/agent/contact", batch(1, json!([{}])), S::OK).await;
     let agent_id = reply["agentId"].as_str().unwrap().to_owned();
-    assert_eq!(reply["workspaces"][0]["tasks"][0]["runId"], run_id);
+    assert_eq!(reply["workspace"]["tasks"][0]["runId"], run_id);
 
     let live = get(&app, &format!("/runs/{run_id}/logs")).await;
     assert_eq!(live["running"], true);

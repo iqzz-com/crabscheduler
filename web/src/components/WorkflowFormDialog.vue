@@ -193,7 +193,7 @@
                 <div class="text-caption text-medium-emphasis">{{ $t('开始通知在首个步骤启动时发送；失败包含步骤失败和超时。') }}</div>
               </v-col>
               <v-col v-if="!webhooksLoading && !webhooksError && !webhooks.length" cols="12">
-                <div class="text-body-2 text-medium-emphasis">{{ $t('尚未配置可用的 Webhook。请先到') }}<router-link to="/settings" class="text-primary">{{ $t('管理节点 → 参数配置 → 回调通知') }}</router-link>{{ $t('添加通知地址。') }}</div>
+                <div class="text-body-2 text-medium-emphasis">{{ $t('尚未配置可用的 Webhook。请先到') }}<router-link to="/settings" class="text-primary">{{ $t('配置管理 → 参数配置 → 回调通知') }}</router-link>{{ $t('添加通知地址。') }}</div>
               </v-col>
             </v-row>
           </v-window-item>

@@ -43,8 +43,8 @@ const RUN_COLUMNS: &str =
      r.finished_at, r.lease_expires_at, r.script_commit";
 
 const AGENT_COLUMNS: &str =
-    "id, name, hostname, os, arch, version, protocol_version, labels, label, capacity, status, \
-     accepts_tasks, last_heartbeat_at, online_since, registered_at";
+    "id, name, agents.workspace_id, hostname, os, arch, version, protocol_version, labels, label, \
+     capacity, status, accepts_tasks, last_heartbeat_at, online_since, registered_at";
 
 /// Filters accepted by [`Store::list_runs`].
 #[derive(Debug, Clone)]
@@ -413,6 +413,17 @@ impl Store {
         rows.into_iter()
             .map(|row| Self::workspace_info(&row).map_err(anyhow::Error::from))
             .collect()
+    }
+
+    /// Resolve a workspace name (the external identifier) to its row id.
+    /// Used when a node binds to a workspace during registration.
+    pub async fn workspace_id_by_name(&self, name: &str) -> CsResult<Option<i64>> {
+        let id: Option<i64> = sqlx::query_scalar("SELECT id FROM workspaces WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(id)
     }
 
     pub async fn create_workspace(
@@ -3198,7 +3209,11 @@ impl Store {
     ///   the two do not share one node record, capacity and task stream.
     /// - New name: create the row, using the supplied id when present so a
     ///   crash before the agent persists it still leaves a stable identity.
-    pub async fn register_agent(&self, request: &AgentRegisterRequest) -> CsResult<Uuid> {
+    pub async fn register_agent(
+        &self,
+        request: &AgentRegisterRequest,
+        workspace_id: i64,
+    ) -> CsResult<Uuid> {
         let labels = labels_to_json(&request.labels)?;
         let now = to_ts(Utc::now());
         let name = request.name.trim();
@@ -3206,15 +3221,24 @@ impl Store {
         // The hostname is descriptive only; the persisted id decides whether
         // this is the same node coming back or a different process with the
         // same name. Keep reading the old heartbeat for the diagnostic log.
-        let existing: Option<(String, String, String)> =
-            sqlx::query_as("SELECT id, hostname, last_heartbeat_at FROM agents WHERE name = ?")
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let existing: Option<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT id, workspace_id, hostname, last_heartbeat_at FROM agents WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
 
-        if let Some((raw_id, hostname, last_heartbeat_at)) = existing {
+        if let Some((raw_id, bound_workspace, hostname, last_heartbeat_at)) = existing {
             let id = parse_uuid(&raw_id)?;
+            // A node name is globally unique and its workspace binding is
+            // immutable: 0 marks a legacy unbound row, which the first
+            // re-registration is allowed to claim for its configured workspace.
+            if bound_workspace != 0 && bound_workspace != workspace_id {
+                return Err(CsError::conflict(format!(
+                    "agent name `{name}` is bound to another workspace"
+                )));
+            }
             if request.agent_id != Some(id) {
                 tracing::warn!(
                     agent = %name,
@@ -3229,10 +3253,11 @@ impl Store {
                 )));
             }
             sqlx::query(
-                "UPDATE agents SET hostname = ?, os = ?, arch = ?, version = ?, protocol_version = ?, \
-                 labels = ?, label = ?, capacity = ?, status = 'online', last_heartbeat_at = ?, \
-                 online_since = ?, ready_releases = NULL WHERE id = ?",
+                "UPDATE agents SET workspace_id = ?, hostname = ?, os = ?, arch = ?, version = ?, \
+                 protocol_version = ?, labels = ?, label = ?, capacity = ?, status = 'online', \
+                 last_heartbeat_at = ?, online_since = ?, ready_releases = NULL WHERE id = ?",
             )
+            .bind(workspace_id)
             .bind(&request.hostname)
             .bind(&request.os)
             .bind(&request.arch)
@@ -3281,12 +3306,13 @@ impl Store {
             None => Uuid::new_v4(),
         };
         sqlx::query(
-            "INSERT INTO agents (id, name, hostname, os, arch, version, protocol_version, labels, \
-             label, capacity, status, last_heartbeat_at, online_since, registered_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?)",
+            "INSERT INTO agents (id, name, workspace_id, hostname, os, arch, version, \
+             protocol_version, labels, label, capacity, status, last_heartbeat_at, online_since, \
+             registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(name)
+        .bind(workspace_id)
         .bind(&request.hostname)
         .bind(&request.os)
         .bind(&request.arch)
@@ -3610,6 +3636,7 @@ impl Store {
              LEFT JOIN workspace_agent_releases wr
                     ON wr.agent_id = agents.id AND wr.workspace_id = {ws}
              LEFT JOIN script_releases local ON local.commit_id = wr.local_release
+             WHERE agents.workspace_id = {ws}
              ORDER BY last_heartbeat_at DESC"
         );
         let rows = sqlx::query(&sql)
@@ -3652,6 +3679,7 @@ impl Store {
                 Ok(AgentOverview {
                     protocol_outdated: agent.protocol_version < AGENT_PROTOCOL_VERSION,
                     agent,
+                    workspace: String::new(),
                     running_count: row.try_get("running_count").map_err(db_err)?,
                     capacity_override: None,
                     script_release,
@@ -4169,6 +4197,7 @@ fn row_to_agent(row: &SqliteRow) -> CsResult<Agent> {
     Ok(Agent {
         id: parse_uuid(&row.try_get::<String, _>("id").map_err(db_err)?)?,
         name: row.try_get("name").map_err(db_err)?,
+        workspace_id: row.try_get("workspace_id").map_err(db_err)?,
         hostname: row.try_get("hostname").map_err(db_err)?,
         os: row.try_get("os").map_err(db_err)?,
         arch: row.try_get("arch").map_err(db_err)?,
@@ -4219,6 +4248,21 @@ async fn ensure_agent_columns(pool: &SqlitePool) -> CsResult<()> {
             .await
             .map_err(db_err)?;
     }
+    // Each node is bound to exactly one workspace. A legacy global row carries
+    // 0 and is invisible to workspace-scoped reads until a restart re-registers
+    // the node with its configured workspace.
+    let has_workspace: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('agents') WHERE name = 'workspace_id')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !has_workspace {
+        sqlx::query("ALTER TABLE agents ADD COLUMN workspace_id INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await
+            .map_err(db_err)?;
+    }
     Ok(())
 }
 
@@ -4229,6 +4273,13 @@ async fn ensure_agent_columns(pool: &SqlitePool) -> CsResult<()> {
 /// hold several rows for one name (the old `name` + `hostname` identity), so the
 /// index is only swapped once [`Store::merge_agents_by_name`] has run; until
 /// then the legacy index stays in place.
+///
+/// `agents` is a global table and node names are globally unique by design: a
+/// node binds to exactly one workspace, so the binding is an immutable column
+/// on this single row rather than a `(workspace_id, name)` key. This is a
+/// deliberate exception to the "unique indexes include workspace_id" rule that
+/// applies to workspace-owned tables; cross-workspace registration of the same
+/// name is rejected in `register_agent` instead of by this index.
 async fn ensure_agent_identity_index(pool: &SqlitePool) -> CsResult<()> {
     let present: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",

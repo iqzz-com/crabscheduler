@@ -143,7 +143,11 @@ agent:
   # 留空时用主机名，即 StatefulSet 的 Pod 名。多副本时必须留空，否则会合并成一个节点。
   name: ""
 
-  # 单节点并发容量，所有工作空间共享，1–256。
+  # 节点必须一对一绑定到某个工作空间；名称须与控制台中已存在的空间一致，否则 Agent 启动退出。
+  # Required workspace binding; must match a workspace already created in the console.
+  workspace: "default"
+
+  # 单节点并发容量，仅在其绑定的工作空间内生效，1–256。
   capacity: 8
   log: "info"
   # 任务匹配标签，例如 ["env=prod", "zone=cn-north"]。

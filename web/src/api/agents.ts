@@ -1,9 +1,11 @@
 import type { AgentHeartbeatPolicy, AgentLogPage, AgentOverview } from '@/types'
 
-import { api } from './client'
+import { api, globalApi } from './client'
 
 export const agentsApi = {
   list: () => api.get<AgentOverview[]>('/agents'),
+  /// Every execution node across all workspaces (administrator only).
+  listAll: () => globalApi.get<AgentOverview[]>('/admin/agents'),
   heartbeatPolicy: () => api.get<AgentHeartbeatPolicy>('/agents/heartbeat-policy'),
   logs: (id: string, after: number, limit: number) =>
     api.get<AgentLogPage>(`/agents/${encodeURIComponent(id)}/logs?after=${after}&limit=${limit}`),

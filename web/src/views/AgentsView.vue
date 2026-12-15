@@ -296,7 +296,7 @@
       <v-card-title id="agent-capacity-title">{{ $t('修改并发容量') }}</v-card-title>
       <v-form @submit.prevent="saveCapacity">
         <v-card-text class="break-anywhere">
-          <p class="mb-3"><strong>{{ capacityTarget.name }}</strong>{{ $t('的并发容量由其所有工作空间共享。调低容量不会中断已运行的任务。') }}</p>
+          <p class="mb-3"><strong>{{ capacityTarget.name }}</strong>{{ $t('的并发容量仅在其绑定的工作空间内生效。调低容量不会中断已运行的任务。') }}</p>
           <v-text-field v-model="capacityDraft" :label="$t('并发容量')" type="number" min="1" :max="maxCapacity" step="1"
             :placeholder="String(capacityTarget.capacity)" clearable persistent-hint
             :hint="`留空则使用 Agent 启动配置（${capacityTarget.capacity}）`" :disabled="updating" />
@@ -332,7 +332,7 @@
       <v-card-title class="pt-5 px-6">{{ $t('清理退役节点') }}</v-card-title>
       <v-card-text class="px-6 break-anywhere">
         <p>{{ $t('确认') }}<strong>{{ retireTarget?.name }}</strong>{{ $t('已在部署端停止且不会重新上线？') }}</p>
-        <p class="mt-2">{{ $t('此操作只清理当前工作空间的注册记录，保留历史执行和日志，不会停止 Agent。') }}</p>
+        <p class="mt-2">{{ $t('此操作清理该节点的注册记录（节点仅属于当前工作空间），保留历史执行和日志，不会停止 Agent。') }}</p>
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />

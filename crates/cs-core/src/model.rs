@@ -774,6 +774,8 @@ pub struct WorkflowRun {
 pub struct Agent {
     pub id: Uuid,
     pub name: String,
+    /// Immutable workspace binding, set at first registration.
+    pub workspace_id: i64,
     pub hostname: String,
     pub os: String,
     pub arch: String,

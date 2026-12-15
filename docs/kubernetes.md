@@ -119,6 +119,8 @@ server:
 
 ## 执行节点
 
+- 节点必须绑定到已存在的工作空间：`agent.workspace`（默认 `default`）会写成 `CS_AGENT_WORKSPACE`。
+  部署前先在控制台创建同名空间，否则 Agent 启动即退出。节点与空间一对一绑定，控制台与脚本发布只作用于该空间。
 - 用 StatefulSet 而不是 Deployment：Pod 名 `<release>-agent-0` 稳定，Agent 默认用主机名
   作为节点身份，重建后不会在控制台多出一个新节点。**不要**给 `agent.name` 固定值并同时
   扩多副本，那会把多个 Pod 合并成一个节点（chart 会直接拒绝这种组合）。
@@ -180,7 +182,7 @@ kubectl -n crabscheduler delete pvc -l app.kubernetes.io/instance=crabscheduler
 - **不能扩服务端副本**：SQLite 单写、调度循环与部分状态在进程内，多副本会重复触发任务。
   chart 对 `server.replicas > 1` 直接渲染失败。需要更高可用性请依赖 PVC 快照与快速重建。
 - **Pod 起不来**：`adminPassword` 短于 12 字节、`CS_AGENT_CAPACITY` 不是数字、`CS_ENV` 不是
-  `production`/`dev`，都会在启动时报错；`kubectl logs` 会给出具体变量名。
+  `production`/`dev`、`agent.workspace` 对应的空间不存在，都会在启动时报错；`kubectl logs` 会给出具体变量名。
   键名拼错时不会报错，只会表现为值没生效，核对 `.env.example`。
 - **登录后立刻掉线 / 无法登录**：`cookieSecure = true` 却用明文 HTTP 访问。改用 HTTPS，
   或临时 `--set server.env=dev`。

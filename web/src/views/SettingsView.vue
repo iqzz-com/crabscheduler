@@ -11,6 +11,7 @@
       <v-tab v-if="isAdmin" value="users">{{ $t('用户管理') }}</v-tab>
       <v-tab v-if="isAdmin" value="workspaces">{{ $t('工作空间') }}</v-tab>
       <v-tab value="general">{{ $t('参数配置') }}</v-tab>
+      <v-tab v-if="isAdmin" value="clients">{{ $t('客户端节点') }}</v-tab>
       <v-tab v-if="isAdmin" value="nodes">{{ $t('服务端节点') }}</v-tab>
     </v-tabs>
 
@@ -182,6 +183,10 @@
         </v-row>
       </v-window-item>
 
+      <v-window-item v-if="isAdmin" value="clients">
+        <ClientNodesPanel />
+      </v-window-item>
+
       <v-window-item v-if="isAdmin" value="nodes">
         <ServerNodesPanel />
       </v-window-item>
@@ -200,6 +205,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { settingsApi } from '@/api/settings'
 import { isAdmin } from '@/api/auth'
 import ExecutionRuntimesCard from '@/components/ExecutionRuntimesCard.vue'
+import ClientNodesPanel from '@/components/ClientNodesPanel.vue'
 import ServerNodesPanel from '@/components/ServerNodesPanel.vue'
 import UsersPanel from '@/components/UsersPanel.vue'
 import WebhooksCard from '@/components/WebhooksCard.vue'
@@ -246,6 +252,7 @@ const tabSubtitles = computed<Record<SettingsTab, string>>(() => ({
   users: t('控制台账号、角色与密码管理'),
   workspaces: t('创建空间并指定服务器上的脚本目录'),
   general: t('Agent 上报、日志回传、数据保留、连续失败保护、运行时与备份恢复'),
+  clients: t('所有工作空间绑定的执行节点'),
   nodes: t('控制平面进程本身的状态与运行日志'),
 }))
 

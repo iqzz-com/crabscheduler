@@ -1,5 +1,5 @@
+use std::sync::Arc;
 use std::time::Duration;
-use std::{collections::HashSet, sync::Arc};
 
 use crate::run_log_streams::Ingest;
 use axum::extract::State;
@@ -14,7 +14,7 @@ use cs_core::api::{
     PollRequest, PollResponse, ResultReceipt, RunLogStream, TaskResultRequest,
     WorkspaceContactResponse, AGENT_LOG_STREAM_INTERVAL_MS, AGENT_POLL_INTERVAL_HEADER,
     AGENT_PROTOCOL_VERSION, MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_LOG_ENTRIES,
-    MAX_AGENT_WORKSPACES, MAX_RUN_LOG_ENTRIES, RUN_LOG_STREAM_INTERVAL_MS,
+    MAX_RUN_LOG_ENTRIES, RUN_LOG_STREAM_INTERVAL_MS,
 };
 use cs_core::model::RunStatus;
 use tokio::time::Instant;
@@ -34,7 +34,8 @@ use crate::workspaces::{WorkspaceRegistry, Workspaces};
     responses(
         (status = 200, description = "Registered agent", body = AgentRegisterResponse),
         (status = 401, description = "Invalid agent token"),
-        (status = 409, description = "Agent name is already in use by another node or process")
+        (status = 404, description = "The requested workspace does not exist"),
+        (status = 409, description = "Agent name is bound to another workspace or owned by another process")
     )
 )]
 pub async fn register(
@@ -57,12 +58,71 @@ async fn register_node(
     }
     request.name = request.name.trim().to_owned();
     request.hostname = request.hostname.trim().to_owned();
+    request.workspace = request.workspace.trim().to_owned();
+    if request.workspace.is_empty() || !cs_core::api::valid_workspace_name(&request.workspace) {
+        return Err(ApiError::bad_request("invalid workspace name"));
+    }
     request.capacity = request.capacity.clamp(1, MAX_AGENT_ACTIVE_RUNS as i64);
 
-    let agent_id = state.store.register_agent(&request).await?;
-    tracing::info!(agent = %request.name, hostname = %request.hostname, %agent_id, "agent registered");
+    // A node can only bind to a workspace that already exists. Resolving the
+    // name here gives the agent a clear 404 at startup if it was misconfigured.
+    let workspace_id = state
+        .primary_store
+        .workspace_id_by_name(&request.workspace)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "workspace `{}` does not exist on the server",
+                request.workspace
+            ))
+        })?;
+    let agent_id = state.store.register_agent(&request, workspace_id).await?;
+    tracing::info!(
+        agent = %request.name,
+        workspace = %request.workspace,
+        hostname = %request.hostname,
+        %agent_id,
+        "agent registered"
+    );
 
     Ok(agent_id)
+}
+
+fn valid_report(report: AgentReleaseReport) -> AgentReleaseReport {
+    let valid = |ids: Vec<String>| {
+        ids.into_iter()
+            .filter(|id| cs_core::release::is_hex(id, 40))
+            .take(256)
+            .collect()
+    };
+    // Reasons are displayed verbatim in the console, so bound what a node can
+    // inject: a known commit, one line, at most 512 characters.
+    let reasons = report.release_errors.map(|errors| {
+        errors
+            .into_iter()
+            .filter(|(commit, _)| cs_core::release::is_hex(commit, 40))
+            .map(|(commit, reason)| (commit, reason.chars().take(512).collect::<String>()))
+            .take(256)
+            .collect()
+    });
+    AgentReleaseReport {
+        ready_releases: report.ready_releases.map(valid),
+        failed_releases: report.failed_releases.map(valid),
+        release_errors: reasons,
+    }
+}
+
+/// Reject an agent that tries to use a workspace-local route while bound to a
+/// different workspace. These routes are mounted with the default workspace's
+/// state, so the node must actually belong to it.
+async fn ensure_bound_to_default(state: &AppState, agent_id: Uuid) -> Result<(), ApiError> {
+    let agent = state.primary_store.get_agent(agent_id).await?;
+    if agent.workspace_id != state.store.ws()? {
+        return Err(ApiError::conflict(
+            "agent is bound to a different workspace",
+        ));
+    }
+    Ok(())
 }
 
 /// Explicit heartbeat for long-running agents.
@@ -78,6 +138,7 @@ pub async fn heartbeat(
     State(state): State<AppState>,
     Json(request): Json<HeartbeatRequest>,
 ) -> Result<Response, ApiError> {
+    ensure_bound_to_default(&state, request.agent_id).await?;
     let report = valid_report(request.releases);
     state.store.record_agent_contact(request.agent_id).await?;
     state
@@ -87,8 +148,6 @@ pub async fn heartbeat(
             report.ready_releases.as_deref(),
             report.failed_releases.as_deref(),
             report.release_errors.as_ref(),
-            // Legacy heartbeats that omit the arrays must not erase the last
-            // known state; they simply do not carry a release report.
             report.ready_releases.as_ref().map(|_| true),
         )
         .await?;
@@ -120,30 +179,6 @@ fn with_poll_interval(state: &AppState, mut response: Response) -> Response {
     response
 }
 
-fn valid_report(report: AgentReleaseReport) -> AgentReleaseReport {
-    let valid = |ids: Vec<String>| {
-        ids.into_iter()
-            .filter(|id| cs_core::release::is_hex(id, 40))
-            .take(256)
-            .collect()
-    };
-    // Reasons are displayed verbatim in the console, so bound what a node can
-    // inject: a known commit, one line, at most 512 characters.
-    let reasons = report.release_errors.map(|errors| {
-        errors
-            .into_iter()
-            .filter(|(commit, _)| cs_core::release::is_hex(commit, 40))
-            .map(|(commit, reason)| (commit, reason.chars().take(512).collect::<String>()))
-            .take(256)
-            .collect()
-    });
-    AgentReleaseReport {
-        ready_releases: report.ready_releases.map(valid),
-        failed_releases: report.failed_releases.map(valid),
-        release_errors: reasons,
-    }
-}
-
 /// Heartbeat and lease work in one round trip.
 #[utoipa::path(
     post,
@@ -157,11 +192,45 @@ pub async fn poll(
     State(state): State<AppState>,
     Json(request): Json<PollRequest>,
 ) -> Result<Response, ApiError> {
+    ensure_bound_to_default(&state, request.agent_id).await?;
     // Capacity 0 is legitimate: a node flushing results without free slots
     // must be able to poll without leasing anything.
     let capacity = request.capacity.clamp(0, 64);
     let poll = poll_node(&state, request, capacity, None, false, false).await?;
     Ok(with_poll_interval(&state, Json(poll).into_response()))
+}
+
+/// Store the outcome of a leased run.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/runs/result",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = TaskResultRequest,
+    responses((status = 204, description = "Run result accepted"), (status = 400, description = "Invalid result status"))
+)]
+pub async fn submit_result(
+    State(state): State<AppState>,
+    Json(request): Json<TaskResultRequest>,
+) -> Result<StatusCode, ApiError> {
+    ensure_bound_to_default(&state, request.agent_id).await?;
+    if !matches!(
+        request.status,
+        RunStatus::Succeeded | RunStatus::Failed | RunStatus::Timeout | RunStatus::Canceled
+    ) {
+        return Err(ApiError::bad_request(
+            "result status must be one of succeeded, failed, timeout, canceled",
+        ));
+    }
+    state.store.finish_run(&request).await?;
+    state.run_log_streams.close(request.run_id);
+    tracing::info!(
+        run = %request.run_id,
+        agent = %request.agent_id,
+        status = %request.status,
+        "run finished"
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn poll_node(
@@ -317,7 +386,7 @@ struct ContactAgent {
     path = "/api/v1/agent/workspaces",
     tag = "Agents",
     security(("AgentToken" = [])),
-    responses((status = 200, description = "All configured workspace IDs", body = [String]))
+    responses((status = 200, description = "Workspace names available for node binding", body = [String]))
 )]
 pub async fn workspace_ids(State(batch): State<BatchState>) -> Json<Vec<String>> {
     Json(batch.registry.keys().await)
@@ -336,7 +405,7 @@ pub async fn contact(
     Json(request): Json<AgentContactRequest>,
 ) -> Result<Json<AgentContactResponse>, ApiError> {
     let batch = batch.live().await?;
-    validate_contact(&batch, &request)?;
+    validate_contact(&request)?;
     ensure_supported_protocol(&batch, &request).await?;
     if !request.long_poll || request.capacity == 0 {
         return contact_once(&batch, request).await.map(Json);
@@ -464,14 +533,7 @@ async fn ensure_supported_protocol(
         return Ok(());
     }
     let store = &batch.states[&batch.default_id].primary_store;
-    let registered = match request.agent_id {
-        Some(id) => store.get_agent(id).await.ok(),
-        None => {
-            store
-                .find_agent_by_name(request.registration.name.trim())
-                .await?
-        }
-    };
+    let registered = store.get_agent(request.agent_id).await.ok();
     if let Some(agent) = registered {
         store
             .record_agent_protocol(agent.id, request.protocol_version)
@@ -490,15 +552,8 @@ async fn ensure_supported_protocol(
     )))
 }
 
-fn validate_contact(batch: &BatchState, request: &AgentContactRequest) -> Result<(), ApiError> {
-    if !(1..=MAX_AGENT_WORKSPACES).contains(&request.workspaces.len())
-        || request
-            .workspaces
-            .iter()
-            .map(|entry| entry.results.len())
-            .sum::<usize>()
-            > MAX_AGENT_BATCH_RESULTS
-    {
+fn validate_contact(request: &AgentContactRequest) -> Result<(), ApiError> {
+    if request.workspace.results.len() > MAX_AGENT_BATCH_RESULTS {
         return Err(ApiError::bad_request("invalid agent batch size"));
     }
     if request.logs.len() > MAX_AGENT_LOG_ENTRIES {
@@ -506,73 +561,80 @@ fn validate_contact(batch: &BatchState, request: &AgentContactRequest) -> Result
             "invalid agent log batch: too many lines",
         ));
     }
-    let mut seen = HashSet::new();
-    if request
-        .workspaces
-        .iter()
-        .any(|entry| !seen.insert(entry.workspace_id.as_deref().unwrap_or(&batch.default_id)))
-    {
-        return Err(ApiError::bad_request("duplicate workspace in agent batch"));
+    if !cs_core::api::valid_workspace_name(&request.workspace.workspace_id) {
+        return Err(ApiError::bad_request("invalid workspace name"));
     }
     Ok(())
 }
 
 fn contact_has_updates(response: &AgentContactResponse, request: &AgentContactRequest) -> bool {
-    response
-        .workspaces
-        .iter()
-        .zip(&request.workspaces)
-        .any(|(workspace, entry)| {
-            !workspace.poll.tasks.is_empty()
-                || workspace.poll.pending_release.is_some()
-                || workspace
-                    .poll
-                    .current_release
+    let workspace = &response.workspace;
+    !workspace.poll.tasks.is_empty()
+        || workspace.poll.pending_release.is_some()
+        || workspace
+            .poll
+            .current_release
+            .as_ref()
+            .is_some_and(|current| {
+                request
+                    .workspace
+                    .releases
+                    .ready_releases
                     .as_ref()
-                    .is_some_and(|current| {
-                        entry
-                            .releases
-                            .ready_releases
-                            .as_ref()
-                            .is_none_or(|ready| !ready.contains(current))
-                    })
-                || !workspace.results.is_empty()
-                || !workspace.cancelled_run_ids.is_empty()
-                || workspace.error.is_some()
-        })
+                    .is_none_or(|ready| !ready.contains(current))
+            })
+        || !workspace.results.is_empty()
+        || !workspace.cancelled_run_ids.is_empty()
+        || workspace.error.is_some()
 }
 
 async fn contact_once(
     batch: &BatchState,
     request: AgentContactRequest,
 ) -> Result<AgentContactResponse, ApiError> {
-    let registered = if let Some(id) = request.agent_id {
-        let registered = batch.states[&batch.default_id].store.get_agent(id).await?;
-        // The hostname is descriptive: a recreated container reports a new one
-        // but is still the same node as long as the name matches.
-        if registered.name != request.registration.name.trim() {
-            return Err(ApiError::conflict(
-                "agent ID does not match its registered identity",
-            ));
-        }
-        registered
+    let store = &batch.states[&batch.default_id].primary_store;
+    let registered = if let Ok(agent) = store.get_agent(request.agent_id).await {
+        agent
     } else {
-        let store = &batch.states[&batch.default_id].store;
+        // The id is unknown (e.g. a first contact before an explicit
+        // register): fall back to the globally unique name, registering the
+        // node with its declared workspace if it does not exist yet.
         match store
             .find_agent_by_name(request.registration.name.trim())
             .await?
         {
             Some(agent) => agent,
             None => {
-                let id = register_node(
-                    &batch.states[&batch.default_id],
-                    request.registration.clone(),
-                )
-                .await?;
+                let mut registration = request.registration.clone();
+                registration.agent_id = Some(request.agent_id);
+                let id = register_node(&batch.states[&batch.default_id], registration).await?;
                 store.get_agent(id).await?
             }
         }
     };
+    if registered.name != request.registration.name.trim() {
+        return Err(ApiError::conflict(
+            "agent ID does not match its registered identity",
+        ));
+    }
+    // A node can only work the workspace it is bound to. The workspace name in
+    // the contact must resolve to the same id fixed at registration, otherwise
+    // a node could claim another workspace's runs by lying in its payload.
+    let workspace_name = request.workspace.workspace_id.clone();
+    let bound_id = batch.states[&batch.default_id]
+        .primary_store
+        .workspace_id_by_name(&workspace_name)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "workspace `{workspace_name}` does not exist on the server"
+            ))
+        })?;
+    if registered.workspace_id != bound_id {
+        return Err(ApiError::conflict(
+            "agent is bound to a different workspace",
+        ));
+    }
     let agent_id = registered.id;
     batch.states[&batch.default_id]
         .primary_store
@@ -609,56 +671,47 @@ async fn contact_once(
     } else {
         (base_capacity, None)
     };
-    let mut capacity = request.capacity.min(64).min(available);
-    let mut replies = Vec::with_capacity(request.workspaces.len());
-    for entry in request.workspaces {
-        let workspace_id = entry
-            .workspace_id
-            .clone()
-            .unwrap_or_else(|| batch.default_id.clone());
-        let mut reply = WorkspaceContactResponse {
-            workspace_id,
-            poll: PollResponse {
-                tasks: Vec::new(),
-                pending_release: None,
-                current_release: None,
-            },
-            results: Vec::new(),
-            cancelled_run_ids: Vec::new(),
-            error: None,
-        };
-        if let Some(state) = batch.registry.get(&reply.workspace_id).await {
-            // Batch agents are protocol v2 by this point. An absent
-            // `readyReleases` means the node deliberately disabled release
-            // sync, not that an older client omitted an unknown field.
-            let reports = Some(entry.releases.ready_releases.is_some());
-            if let Err(err) = contact_workspace(
-                &state,
-                &agent,
-                entry,
-                &mut reply,
-                capacity,
-                reports,
-                request.supports_execution_options,
-            )
-            .await
-            {
-                reply.error = Some(err.message().to_owned());
-            }
-        } else {
-            reply.error = Some("workspace not found".into());
-            reply.results = entry
-                .results
-                .into_iter()
-                .map(|result| ResultReceipt {
-                    run_id: result.run_id,
-                    final_receipt: true,
-                    error: reply.error.clone(),
-                })
-                .collect();
+    let capacity = request.capacity.min(64).min(available);
+    let entry = request.workspace;
+    let mut reply = WorkspaceContactResponse {
+        workspace_id: workspace_name.clone(),
+        poll: PollResponse {
+            tasks: Vec::new(),
+            pending_release: None,
+            current_release: None,
+        },
+        results: Vec::new(),
+        cancelled_run_ids: Vec::new(),
+        error: None,
+    };
+    if let Some(state) = batch.registry.get(&workspace_name).await {
+        // An absent `readyReleases` means the node deliberately disabled
+        // release sync, not that an older client omitted an unknown field.
+        let reports = Some(entry.releases.ready_releases.is_some());
+        if let Err(err) = contact_workspace(
+            &state,
+            &agent,
+            entry,
+            &mut reply,
+            capacity,
+            reports,
+            request.supports_execution_options,
+        )
+        .await
+        {
+            reply.error = Some(err.message().to_owned());
         }
-        capacity -= reply.poll.tasks.len();
-        replies.push(reply);
+    } else {
+        reply.error = Some("workspace not found".into());
+        reply.results = entry
+            .results
+            .into_iter()
+            .map(|result| ResultReceipt {
+                run_id: result.run_id,
+                final_receipt: true,
+                error: reply.error.clone(),
+            })
+            .collect();
     }
     let settings = batch.states[&batch.default_id].runtime_config.get();
     // Logs ride a dedicated stream that only exists while somebody is looking
@@ -699,7 +752,7 @@ async fn contact_once(
         effective_capacity,
         log_stream,
         run_log_streams,
-        workspaces: replies,
+        workspace: reply,
     })
 }
 
@@ -770,88 +823,4 @@ async fn contact_workspace(
     )
     .await?;
     Ok(())
-}
-
-/// Store the outcome of a leased run.
-#[utoipa::path(
-    post,
-    path = "/api/v1/agent/runs/result",
-    tag = "Agents",
-    security(("AgentToken" = [])),
-    request_body = TaskResultRequest,
-    responses((status = 204, description = "Run result accepted"), (status = 400, description = "Invalid result status"))
-)]
-pub async fn submit_result(
-    State(state): State<AppState>,
-    Json(request): Json<TaskResultRequest>,
-) -> Result<StatusCode, ApiError> {
-    if !matches!(
-        request.status,
-        RunStatus::Succeeded | RunStatus::Failed | RunStatus::Timeout | RunStatus::Canceled
-    ) {
-        return Err(ApiError::bad_request(
-            "result status must be one of succeeded, failed, timeout, canceled",
-        ));
-    }
-
-    state.store.finish_run(&request).await?;
-    state.run_log_streams.close(request.run_id);
-    tracing::info!(
-        run = %request.run_id,
-        agent = %request.agent_id,
-        status = %request.status,
-        exit_code = ?request.exit_code,
-        duration_ms = ?request.duration_ms,
-        "run finished"
-    );
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// State for the legacy single-workspace agent endpoints.
-///
-/// The router is built once, so binding those routes to the startup default
-/// workspace would mean "create the first workspace, then restart the server
-/// before an agent can register". Resolving the default workspace per request
-/// keeps an empty installation usable as soon as the space exists.
-#[derive(Clone)]
-pub struct LegacyState {
-    pub registry: WorkspaceRegistry,
-}
-
-impl LegacyState {
-    async fn state(&self) -> Result<AppState, ApiError> {
-        self.registry
-            .default_state()
-            .await
-            .ok_or_else(|| ApiError::conflict("还没有工作空间：请先在控制台创建空间，再启动 Agent"))
-    }
-}
-
-pub async fn legacy_register(
-    State(legacy): State<LegacyState>,
-    Json(request): Json<AgentRegisterRequest>,
-) -> Result<(StatusCode, Json<AgentRegisterResponse>), ApiError> {
-    register(State(legacy.state().await?), Json(request)).await
-}
-
-pub async fn legacy_heartbeat(
-    State(legacy): State<LegacyState>,
-    Json(request): Json<HeartbeatRequest>,
-) -> Result<Response, ApiError> {
-    heartbeat(State(legacy.state().await?), Json(request)).await
-}
-
-pub async fn legacy_poll(
-    State(legacy): State<LegacyState>,
-    Json(request): Json<PollRequest>,
-) -> Result<Response, ApiError> {
-    poll(State(legacy.state().await?), Json(request)).await
-}
-
-pub async fn legacy_submit_result(
-    State(legacy): State<LegacyState>,
-    Json(request): Json<TaskResultRequest>,
-) -> Result<StatusCode, ApiError> {
-    submit_result(State(legacy.state().await?), Json(request)).await
 }

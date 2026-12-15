@@ -115,18 +115,22 @@ async fn register(store: &Store, name: &str) -> Uuid {
 
 async fn register_with_labels(store: &Store, name: &str, labels: Labels) -> Uuid {
     store
-        .register_agent(&AgentRegisterRequest {
-            name: name.into(),
-            hostname: "test".into(),
-            os: "linux".into(),
-            arch: "arm64".into(),
-            version: "test".into(),
-            labels,
-            label: String::new(),
-            capacity: 1,
-            protocol_version: 0,
-            agent_id: None,
-        })
+        .register_agent(
+            &AgentRegisterRequest {
+                name: name.into(),
+                workspace: "default".into(),
+                hostname: "test".into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                version: "test".into(),
+                labels,
+                label: String::new(),
+                capacity: 1,
+                protocol_version: 0,
+                agent_id: None,
+            },
+            1,
+        )
         .await
         .unwrap()
 }
@@ -134,18 +138,22 @@ async fn register_with_labels(store: &Store, name: &str, labels: Labels) -> Uuid
 /// Re-register a name while claiming a specific persisted identity.
 async fn register_as(store: &Store, name: &str, agent_id: Uuid, hostname: &str) -> Uuid {
     store
-        .register_agent(&AgentRegisterRequest {
-            name: name.into(),
-            hostname: hostname.into(),
-            os: "linux".into(),
-            arch: "arm64".into(),
-            version: "test".into(),
-            labels: BTreeMap::new(),
-            label: String::new(),
-            capacity: 1,
-            protocol_version: 0,
-            agent_id: Some(agent_id),
-        })
+        .register_agent(
+            &AgentRegisterRequest {
+                name: name.into(),
+                workspace: "default".into(),
+                hostname: hostname.into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                version: "test".into(),
+                labels: BTreeMap::new(),
+                label: String::new(),
+                capacity: 1,
+                protocol_version: 0,
+                agent_id: Some(agent_id),
+            },
+            1,
+        )
         .await
         .unwrap()
 }
@@ -159,18 +167,22 @@ async fn agent_identity_is_the_node_name_not_the_hostname() {
     // A recreated container comes back with a different hostname but the same
     // persisted id, so it reclaims the name without waiting for offline.
     let same = store
-        .register_agent(&AgentRegisterRequest {
-            name: "company-server".into(),
-            hostname: "9f2c1ab4d7e0".into(),
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            version: "test".into(),
-            labels: BTreeMap::new(),
-            label: String::new(),
-            capacity: 2,
-            protocol_version: 3,
-            agent_id: Some(agent_id),
-        })
+        .register_agent(
+            &AgentRegisterRequest {
+                name: "company-server".into(),
+                workspace: "default".into(),
+                hostname: "9f2c1ab4d7e0".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                version: "test".into(),
+                labels: BTreeMap::new(),
+                label: String::new(),
+                capacity: 2,
+                protocol_version: 3,
+                agent_id: Some(agent_id),
+            },
+            1,
+        )
         .await
         .unwrap();
 
@@ -190,18 +202,22 @@ async fn a_name_is_reclaimed_only_by_its_persisted_id() {
     // A different identity (or no identity at all) must not take the name.
     for provided in [None, Some(Uuid::new_v4())] {
         let error = store
-            .register_agent(&AgentRegisterRequest {
-                name: "worker".into(),
-                hostname: "other-host".into(),
-                os: "linux".into(),
-                arch: "arm64".into(),
-                version: "test".into(),
-                labels: BTreeMap::new(),
-                label: String::new(),
-                capacity: 1,
-                protocol_version: 0,
-                agent_id: provided,
-            })
+            .register_agent(
+                &AgentRegisterRequest {
+                    name: "worker".into(),
+                    workspace: "default".into(),
+                    hostname: "other-host".into(),
+                    os: "linux".into(),
+                    arch: "arm64".into(),
+                    version: "test".into(),
+                    labels: BTreeMap::new(),
+                    label: String::new(),
+                    capacity: 1,
+                    protocol_version: 0,
+                    agent_id: provided,
+                },
+                1,
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, cs_core::CsError::Conflict(_)), "{error:?}");
@@ -237,18 +253,22 @@ async fn a_supplied_id_is_used_for_a_new_name_but_cannot_be_hijacked() {
 
     // The same id cannot be adopted by a different name.
     let error = store
-        .register_agent(&AgentRegisterRequest {
-            name: "second".into(),
-            hostname: "host-b".into(),
-            os: "linux".into(),
-            arch: "arm64".into(),
-            version: "test".into(),
-            labels: BTreeMap::new(),
-            label: String::new(),
-            capacity: 1,
-            protocol_version: 0,
-            agent_id: Some(supplied),
-        })
+        .register_agent(
+            &AgentRegisterRequest {
+                name: "second".into(),
+                workspace: "default".into(),
+                hostname: "host-b".into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                version: "test".into(),
+                labels: BTreeMap::new(),
+                label: String::new(),
+                capacity: 1,
+                protocol_version: 0,
+                agent_id: Some(supplied),
+            },
+            1,
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, cs_core::CsError::Conflict(_)), "{error:?}");
@@ -1817,18 +1837,22 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
 
     let labels = BTreeMap::new();
     let agent = store
-        .register_agent(&AgentRegisterRequest {
-            name: "release-agent".to_owned(),
-            hostname: "host".to_owned(),
-            os: "test".to_owned(),
-            arch: "test".to_owned(),
-            version: "0".to_owned(),
-            labels: labels.clone(),
-            label: String::new(),
-            capacity: 2,
-            protocol_version: 0,
-            agent_id: None,
-        })
+        .register_agent(
+            &AgentRegisterRequest {
+                name: "release-agent".to_owned(),
+                workspace: "default".into(),
+                hostname: "host".to_owned(),
+                os: "test".to_owned(),
+                arch: "test".to_owned(),
+                version: "0".to_owned(),
+                labels: labels.clone(),
+                label: String::new(),
+                capacity: 2,
+                protocol_version: 0,
+                agent_id: None,
+            },
+            1,
+        )
         .await
         .unwrap();
 

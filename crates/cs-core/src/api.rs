@@ -475,12 +475,16 @@ pub struct AgentAccessOptions {
 /// Bumped whenever the agent-facing contract changes in a way that older agent
 /// builds cannot serve correctly. The server rejects lower versions instead of
 /// letting them silently drop responses and strand leased runs.
-pub const AGENT_PROTOCOL_VERSION: u32 = 2;
+/// Protocol version 3 binds each node to exactly one workspace and replaces the
+/// multi-workspace contact fan-out with a single `workspace` payload.
+pub const AGENT_PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegisterRequest {
     pub name: String,
+    /// Workspace name this node binds to. Required; must exist on the server.
+    pub workspace: String,
     pub hostname: String,
     pub os: String,
     pub arch: String,
@@ -815,6 +819,9 @@ pub struct AgentScriptRelease {
 pub struct AgentOverview {
     #[serde(flatten)]
     pub agent: crate::model::Agent,
+    /// Display name of the workspace this node is bound to.
+    #[serde(default)]
+    pub workspace: String,
     pub running_count: i64,
     #[serde(default)]
     pub capacity_override: Option<u32>,
@@ -1087,7 +1094,6 @@ pub struct WorkspaceCatalog {
     pub infos: Vec<WorkspaceInfo>,
 }
 
-pub const MAX_AGENT_WORKSPACES: usize = 32;
 pub const MAX_AGENT_BATCH_RESULTS: usize = 8;
 pub const MAX_AGENT_ACTIVE_RUNS: usize = 256;
 pub const MAX_TASK_TIMEOUT_SECS: i64 = 86_400;
@@ -1102,17 +1108,15 @@ pub struct AgentContactRequest {
     /// Protocol implemented by the agent build; absent on older agents.
     #[serde(default)]
     pub protocol_version: u32,
-    /// The single global node identity shared by every workspace contact.
-    /// Optional for older clients that registered implicitly while contacting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<Uuid>,
+    /// Node identity returned by registration; required in protocol v3.
+    pub agent_id: Uuid,
     pub capacity: usize,
     /// Keep the request open while waiting for work. Older agents default to false.
     #[serde(default)]
     pub long_poll: bool,
     #[serde(default)]
     pub supports_execution_options: bool,
-    /// Runs executing or awaiting a result receipt, across all workspaces.
+    /// Runs executing or awaiting a result receipt in the bound workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occupied_slots: Option<usize>,
     /// Identifies one agent process; a new value tells the server to drop the
@@ -1122,14 +1126,15 @@ pub struct AgentContactRequest {
     /// Runtime log lines the server has not stored yet, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<AgentLogEntry>,
-    pub workspaces: Vec<WorkspaceContact>,
+    /// The single workspace this node is bound to.
+    pub workspace: WorkspaceContact,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceContact {
-    /// Omitted only when addressing the legacy/default workspace.
-    pub workspace_id: Option<String>,
+    /// Workspace name this node is bound to; must match the registration.
+    pub workspace_id: String,
     /// Running executions and finished executions still awaiting a receipt.
     /// Omitted by agents that do not report individual runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1143,7 +1148,7 @@ pub struct WorkspaceContact {
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentContactResponse {
-    /// The global node identity used for every workspace in this contact.
+    /// The bound node identity.
     pub agent_id: Uuid,
     pub poll_interval_secs: u64,
     #[serde(default)]
@@ -1159,8 +1164,8 @@ pub struct AgentContactResponse {
     /// Runs whose live log panel is open; usually empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_log_streams: Vec<RunLogStream>,
-    /// Replies appear in the same order as the submitted workspaces.
-    pub workspaces: Vec<WorkspaceContactResponse>,
+    /// Reply for the single bound workspace.
+    pub workspace: WorkspaceContactResponse,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1186,7 +1191,7 @@ pub struct ResultReceipt {
 
 #[cfg(test)]
 mod tests {
-    use super::AgentReleaseReport;
+    use super::{AgentContactRequest, AgentReleaseReport, AGENT_PROTOCOL_VERSION};
 
     /// An agent that predates failure reasons sends only the id list; a newer
     /// server must read it exactly as before.
@@ -1226,5 +1231,28 @@ mod tests {
         // Nothing is emitted when a node cannot say why.
         let silent = serde_json::to_value(AgentReleaseReport::default()).unwrap();
         assert_eq!(silent, serde_json::json!({}));
+    }
+
+    /// Protocol v3 carries one bound-workspace contact, not an array of them.
+    #[test]
+    fn contact_uses_a_single_bound_workspace() {
+        assert_eq!(AGENT_PROTOCOL_VERSION, 3);
+        let json = r#"{
+            "registration": {
+                "name": "node-a", "workspace": "default", "hostname": "h",
+                "os": "linux", "arch": "x86_64", "version": "0.1.0",
+                "labels": {}, "label": "", "capacity": 4
+            },
+            "agentId": "00000000-0000-0000-0000-000000000001",
+            "capacity": 4,
+            "workspace": {
+                "workspaceId": "default",
+                "readyReleases": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                "results": []
+            }
+        }"#;
+        let request: AgentContactRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.workspace.workspace_id, "default");
+        assert_eq!(request.registration.workspace, "default");
     }
 }

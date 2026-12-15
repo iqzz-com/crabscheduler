@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use cs_core::api::MAX_AGENT_ACTIVE_RUNS;
+use cs_core::api::{valid_workspace_name, MAX_AGENT_ACTIVE_RUNS};
 use cs_core::model::Labels;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -40,6 +40,9 @@ pub struct Config {
 
     /// Stable name for this node. Defaults to the hostname.
     pub name: String,
+
+    /// Workspace name this node binds to. Required; must exist on the server.
+    pub workspace: String,
 
     /// Scheduling labels, e.g. `["env=dev", "zone=local"]`.
     pub labels: Labels,
@@ -102,6 +105,22 @@ impl Config {
             Some(raw) => parse_host_list(&raw)?,
             None => default_plaintext_release_hosts(),
         };
+        // A node binds to exactly one workspace, which must be declared
+        // explicitly. Missing or invalid values fail startup before any
+        // network call so a misconfigured agent never registers anywhere.
+        let workspace = args
+            .workspace
+            .or(vars.workspace)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CS_AGENT_WORKSPACE / --workspace is required: a node must bind to exactly one workspace"
+                )
+            })?
+            .trim()
+            .to_owned();
+        if !valid_workspace_name(&workspace) {
+            anyhow::bail!("invalid workspace name `{workspace}`");
+        }
 
         Ok(Self {
             server_url: args
@@ -117,6 +136,7 @@ impl Config {
                 .or(vars.token)
                 .unwrap_or_else(|| "dev-agent-token-change-me".into()),
             name: args.name.or(vars.name).unwrap_or_else(default_agent_name),
+            workspace,
             labels,
             capacity,
             allow_plaintext_release_hosts,
@@ -217,6 +237,7 @@ struct EnvVars {
     data_dir: Option<PathBuf>,
     token: Option<String>,
     name: Option<String>,
+    workspace: Option<String>,
     /// JSON array, the same shape as `--labels`.
     labels: Option<String>,
     /// Raw integer; parsed and clamped with the flag values.
@@ -237,6 +258,7 @@ impl EnvVars {
             data_dir: var("CS_DATA_DIR", dotenv).map(PathBuf::from),
             token: var("CS_AGENT_TOKEN", dotenv),
             name: var("CS_AGENT_NAME", dotenv),
+            workspace: var("CS_AGENT_WORKSPACE", dotenv),
             labels: var("CS_AGENT_LABELS", dotenv),
             capacity: var("CS_AGENT_CAPACITY", dotenv),
             allow_plaintext_release_hosts: var("CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS", dotenv),
@@ -306,6 +328,10 @@ struct Args {
     /// Stable name for this node (`CS_AGENT_NAME`).
     #[arg(long)]
     name: Option<String>,
+
+    /// Workspace name to bind to (`CS_AGENT_WORKSPACE`), required.
+    #[arg(long)]
+    workspace: Option<String>,
 
     /// JSON array of scheduling labels (`CS_AGENT_LABELS`).
     #[arg(long)]
@@ -435,6 +461,8 @@ mod tests {
             "from-flag-token",
             "--name",
             "node-a",
+            "--workspace",
+            "default",
             "--capacity",
             "8",
             "--log",
@@ -446,6 +474,7 @@ mod tests {
         assert_eq!(config.server_url, "https://scheduler.example.com");
         assert_eq!(config.token, "from-flag-token");
         assert_eq!(config.name, "node-a");
+        assert_eq!(config.workspace, "default");
         assert_eq!(config.capacity, 8);
         assert_eq!(config.log, "debug");
         assert_eq!(config.labels.get("env").map(String::as_str), Some("prod"));
@@ -457,9 +486,10 @@ mod tests {
 
     #[test]
     fn defaults_apply_when_nothing_is_set() {
-        let config = resolve(&[]).unwrap();
+        let config = resolve(&["--workspace", "default"]).unwrap();
         assert_eq!(config.server_url, "http://127.0.0.1:8080");
         assert_eq!(config.data_dir, PathBuf::from("/data/crabscheduler-agent"));
+        assert_eq!(config.workspace, "default");
         assert_eq!(config.capacity, DEFAULT_CAPACITY);
         assert_eq!(config.log, "info");
         assert_eq!(config.labels.get("env").map(String::as_str), Some("dev"));
@@ -470,11 +500,24 @@ mod tests {
     }
 
     #[test]
+    fn workspace_is_required() {
+        let error = format!("{:#}", resolve(&[]).unwrap_err());
+        assert!(error.contains("workspace"), "{error}");
+    }
+
+    #[test]
+    fn invalid_workspace_name_is_rejected() {
+        let error = format!("{:#}", resolve(&["--workspace", "bad/name"]).unwrap_err());
+        assert!(error.contains("invalid workspace name"), "{error}");
+    }
+
+    #[test]
     fn environment_supplies_values() {
         let vars = EnvVars {
             server_url: Some("http://crabscheduler-server:8080".into()),
             token: Some("env-token-0123456789".into()),
             name: Some("agent-a".into()),
+            workspace: Some("default".into()),
             capacity: Some("9999".into()),
             labels: Some(r#"["env=prod"]"#.into()),
             allow_plaintext_release_hosts: Some(r#"[" Control.Plane "]"#.into()),
@@ -485,6 +528,7 @@ mod tests {
         assert_eq!(config.server_url, "http://crabscheduler-server:8080");
         assert_eq!(config.token, "env-token-0123456789");
         assert_eq!(config.name, "agent-a");
+        assert_eq!(config.workspace, "default");
         assert_eq!(config.log, "debug");
         // 越界容量与命令行一样被夹到上限。
         assert_eq!(config.capacity, MAX_AGENT_ACTIVE_RUNS);
@@ -496,6 +540,7 @@ mod tests {
     fn flags_win_over_the_environment() {
         let vars = EnvVars {
             server_url: Some("http://example.invalid:9999".into()),
+            workspace: Some("env-space".into()),
             capacity: Some("2".into()),
             log: Some("trace".into()),
             ..Default::default()
@@ -505,11 +550,14 @@ mod tests {
                 "cs-agent".to_string(),
                 "--server-url".into(),
                 "http://flag.invalid:8080".into(),
+                "--workspace".into(),
+                "flag-space".into(),
             ]),
             vars,
         )
         .unwrap();
         assert_eq!(config.server_url, "http://flag.invalid:8080");
+        assert_eq!(config.workspace, "flag-space");
         assert_eq!(config.capacity, 2);
         assert_eq!(config.log, "trace");
     }
@@ -522,6 +570,7 @@ mod tests {
         let file = parse_dotenv(std::io::Cursor::new(
             "CS_SERVER_URL=http://dotenv.invalid:8080\n\
              CS_AGENT_TOKEN=file-token\n\
+             CS_AGENT_WORKSPACE=default\n\
              CS_AGENT_CAPACITY=4\n\
              CS_AGENT_LOG=debug\n",
         ))
@@ -533,6 +582,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.server_url, "http://dotenv.invalid:8080");
         assert_eq!(config.token, "file-token");
+        assert_eq!(config.workspace, "default");
         assert_eq!(config.capacity, 4);
         assert_eq!(config.log, "debug");
     }
@@ -543,7 +593,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let file = parse_dotenv(std::io::Cursor::new(
-            "CS_SERVER_URL=http://dotenv.invalid:8080\nCS_AGENT_TOKEN=file-token\n",
+            "CS_SERVER_URL=http://dotenv.invalid:8080\nCS_AGENT_TOKEN=file-token\nCS_AGENT_WORKSPACE=default\n",
         ))
         .unwrap();
         std::env::set_var("CS_SERVER_URL", "http://exported.invalid:9090");
@@ -566,10 +616,17 @@ mod tests {
     #[test]
     fn capacity_is_clamped() {
         assert_eq!(
-            resolve(&["--capacity", "9999"]).unwrap().capacity,
+            resolve(&["--workspace", "default", "--capacity", "9999"])
+                .unwrap()
+                .capacity,
             MAX_AGENT_ACTIVE_RUNS
         );
-        assert_eq!(resolve(&["--capacity", "0"]).unwrap().capacity, 1);
+        assert_eq!(
+            resolve(&["--workspace", "default", "--capacity", "0"])
+                .unwrap()
+                .capacity,
+            1
+        );
     }
 
     #[test]
@@ -588,6 +645,8 @@ mod tests {
     #[test]
     fn plaintext_release_hosts_are_normalised() {
         let config = resolve(&[
+            "--workspace",
+            "default",
             "--allow-plaintext-release-hosts",
             r#"[" Host.Docker.Internal ", ""]"#,
         ])

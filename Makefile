@@ -61,6 +61,7 @@ agent:
 	CS_AGENT_TOKEN=$${CS_AGENT_TOKEN:-$(DEV_TOKEN)} \
 	CS_SERVER_URL=$${CS_SERVER_URL:-http://127.0.0.1:8080} \
 	CS_AGENT_NAME=$${CS_AGENT_NAME:-local-dev} \
+	CS_AGENT_WORKSPACE=$${CS_AGENT_WORKSPACE:-default} \
 	CS_AGENT_CAPACITY= CS_AGENT_LABELS= \
 	CS_DATA_DIR=$${CS_DATA_DIR:-data/crabscheduler-agent} \
 	cargo run -p cs-agent

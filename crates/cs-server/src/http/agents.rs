@@ -17,7 +17,7 @@ use crate::workspaces::WorkspaceRegistry;
     path = "/api/v1/agents",
     tag = "Agents",
     security(("ConsoleSession" = [])),
-    responses((status = 200, description = "Global agents with release state for the current workspace", body = [AgentOverview]))
+    responses((status = 200, description = "Nodes bound to the current workspace with release state", body = [AgentOverview]))
 )]
 pub(super) async fn list(
     State(state): State<AppState>,
@@ -29,6 +29,7 @@ pub(super) async fn list(
     let overrides = state.primary_store.agent_capacity_overrides().await?;
     agents.retain(|entry| access.allows_agent(&entry.agent));
     for entry in &mut agents {
+        entry.workspace = state.workspace_name.clone();
         entry.running_count = running.get(&entry.agent.id).copied().unwrap_or_default();
         if let Some((script_release, local_script_release)) = releases.get(&entry.agent.id) {
             entry.script_release.clone_from(script_release);
@@ -39,6 +40,39 @@ pub(super) async fn list(
         }
         entry.capacity_override = overrides.get(&entry.agent.name).copied();
     }
+    Ok(Json(agents))
+}
+
+/// List every execution node across all workspaces (administrator view).
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/agents",
+    tag = "Agents",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Every execution node with its bound workspace", body = [AgentOverview]))
+)]
+pub(super) async fn list_all(
+    State(state): State<AppState>,
+    Extension(registry): Extension<WorkspaceRegistry>,
+) -> Result<Json<Vec<AgentOverview>>, ApiError> {
+    let states = registry.snapshot().await;
+    let overrides = state.primary_store.agent_capacity_overrides().await?;
+    let mut agents = Vec::new();
+    for workspace in states.values() {
+        // Each workspace's scoped store computes release state and running
+        // counts for the nodes bound to it, so union them per workspace.
+        for mut entry in workspace.store.list_agents().await? {
+            entry.workspace = workspace.workspace_name.clone();
+            entry.capacity_override = overrides.get(&entry.agent.name).copied();
+            agents.push(entry);
+        }
+    }
+    agents.sort_by(|left, right| {
+        right
+            .agent
+            .last_heartbeat_at
+            .cmp(&left.agent.last_heartbeat_at)
+    });
     Ok(Json(agents))
 }
 

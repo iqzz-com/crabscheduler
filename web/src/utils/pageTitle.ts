@@ -4,12 +4,13 @@ import type { RouteLocationNormalized, RouteLocationNormalizedLoaded } from 'vue
 /**
  * Settings tabs. The value is the i18n key used both as the page heading and
  * as the app-bar title, so a tab switch renames the page instead of leaving a
- * generic "管理节点" above three quite different panels.
+ * generic "配置管理" above several quite different panels.
  */
 export const settingsTabTitles = {
   users: '用户管理',
   workspaces: '工作空间',
   general: '参数配置',
+  clients: '客户端节点',
   nodes: '服务端节点',
 } as const
 

@@ -225,7 +225,7 @@ function switchWorkspace(id: string) {
 
 onMounted(loadWorkspaces)
 
-// 「管理节点」里新建空间后重新解析当前空间：首个空间创建后无需刷新页面即可进入控制台。
+// 「配置管理」里新建空间后重新解析当前空间：首个空间创建后无需刷新页面即可进入控制台。
 function reloadOnWorkspaceChange() {
   void loadWorkspaces()
 }
@@ -242,7 +242,7 @@ const navItems = computed(() => [
   { title: t('脚本管理'), icon: 'mdi-file-code-outline', to: '/scripts' },
   { title: t('执行记录'), icon: 'mdi-history', to: '/runs' },
   { title: t('执行节点'), icon: 'mdi-server-network', to: '/agents' },
-  { title: t('管理节点'), icon: 'mdi-cog-outline', to: '/settings' },
+  { title: t('配置管理'), icon: 'mdi-cog-outline', to: '/settings' },
 ])
 
 /// 常驻任务与定时任务共用 /jobs 入口，侧边栏保持同一项高亮；其余入口沿用默认匹配。

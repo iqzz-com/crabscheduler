@@ -293,6 +293,8 @@ export interface AgentAccessOptions {
 export interface Agent {
   id: string
   name: string
+  /** 节点绑定的工作空间 id，注册后不可变。 */
+  workspaceId: number
   hostname: string
   os: string
   arch: string
@@ -311,6 +313,8 @@ export interface Agent {
 export type AgentReleaseStatus = 'ready' | 'not_ready' | 'failed' | 'unsupported'
 
 export interface AgentOverview extends Agent {
+  /** 节点绑定的工作空间名称（全局节点列表用于展示）。 */
+  workspace: string
   runningCount: number
   capacityOverride: number | null
   scriptRelease: {

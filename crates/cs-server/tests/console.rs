@@ -360,7 +360,7 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
         S::UNAUTHORIZED,
     )
     .await;
-    let agent = json!({"name":"agent","hostname":"host","os":"linux","arch":"arm64","version":"test","capacity":1});
+    let agent = json!({"name":"agent","workspace":"default","hostname":"host","os":"linux","arch":"arm64","version":"test","capacity":1});
     send(
         &app,
         "POST",
@@ -376,7 +376,7 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
             &app,
             "POST",
             "/agent/register",
-            json!({"name":name,"hostname":name,"os":"linux","arch":"arm64","version":"test","capacity":1,"labels":{"env":value}}),
+            json!({"name":name,"workspace":"default","hostname":name,"os":"linux","arch":"arm64","version":"test","capacity":1,"labels":{"env":value}}),
             &agent_header,
             S::OK,
         )
@@ -845,7 +845,21 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     .await;
     send(&app, "GET", "/users", Value::Null, &member, S::FORBIDDEN).await;
 
-    let registration = json!({"registration":{"name":"test-node","hostname":"test-host", "os":"linux","arch":"arm64","version":"test","capacity":1},"protocolVersion":2,"capacity":0,"workspaces":[{"workspaceId":"ops"}]});
+    let registered = json_body(send(
+        &app,
+        "POST",
+        "/agent/register",
+        json!({"name":"test-node","workspace":"ops","hostname":"test-host", "os":"linux","arch":"arm64","version":"test","capacity":1}),
+        &[("authorization", "Bearer console-agent-token")],
+        S::OK,
+    ).await).await;
+    let registration = json!({
+        "registration":{"name":"test-node","workspace":"ops","hostname":"test-host", "os":"linux","arch":"arm64","version":"test","capacity":1},
+        "protocolVersion":3,
+        "agentId": registered["agentId"].as_str().unwrap(),
+        "capacity":0,
+        "workspace":{"workspaceId":"ops"}
+    });
     let response = send(
         &app,
         "POST",
@@ -2197,7 +2211,7 @@ async fn finished_runs_can_be_deleted_but_active_runs_cannot() {
         &app,
         "POST",
         "/agent/register",
-        json!({"name":"runner","hostname":"test","os":"unix","arch":"test","version":"1","capacity":1}),
+        json!({"name":"runner","workspace":"default","hostname":"test","os":"unix","arch":"test","version":"1","capacity":1}),
         &agent,
         S::OK,
     )
@@ -2256,11 +2270,12 @@ async fn finished_runs_can_be_deleted_but_active_runs_cannot() {
             "POST",
             "/agent/contact",
             json!({
-                "registration":{"name":"runner","hostname":"test","os":"unix","arch":"test","version":"1","capacity":1},
-                "protocolVersion":2,
+                "registration":{"name":"runner","workspace":"default","hostname":"test","os":"unix","arch":"test","version":"1","capacity":1},
+                "protocolVersion":3,
+                "agentId": agent_id,
                 "capacity":1,
                 "supportsExecutionOptions":true,
-                "workspaces":[{"workspaceId":"default"}]
+                "workspace":{"workspaceId":"default"}
             }),
             &agent,
             S::OK,
@@ -2268,14 +2283,20 @@ async fn finished_runs_can_be_deleted_but_active_runs_cannot() {
         .await,
     )
     .await;
-    assert_eq!(leased["workspaces"][0]["tasks"][0]["runId"], run_id);
+    assert_eq!(leased["workspace"]["tasks"][0]["runId"], run_id);
     send(
         &app,
         "POST",
-        "/agent/runs/result",
-        json!({"runId":run_id,"agentId":agent_id,"status":"succeeded","exitCode":0,"output":"done"}),
+        "/agent/contact",
+        json!({
+            "registration":{"name":"runner","workspace":"default","hostname":"test","os":"unix","arch":"test","version":"1","capacity":1},
+            "protocolVersion":3,
+            "agentId":agent_id,
+            "capacity":0,
+            "workspace":{"workspaceId":"default","results":[{"runId":run_id,"agentId":agent_id,"status":"succeeded","exitCode":0,"output":"done"}]}
+        }),
         &agent,
-        S::NO_CONTENT,
+        S::OK,
     )
     .await;
 

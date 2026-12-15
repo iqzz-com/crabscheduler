@@ -91,7 +91,7 @@ const router = createRouter({
           path: 'settings',
           name: 'settings',
           component: () => import('@/views/SettingsView.vue'),
-          meta: { title: '管理节点', global: true },
+          meta: { title: '配置管理', global: true },
         },
         // User management now lives in a tab of the settings page.
         { path: 'users', redirect: { name: 'settings', query: { tab: 'users' } } },

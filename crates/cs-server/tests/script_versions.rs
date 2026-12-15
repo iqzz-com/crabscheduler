@@ -54,6 +54,25 @@ async fn application(store: &Store, root: &Path, data: &Path) -> AppState {
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
         .await
         .unwrap();
+    // Registration resolves the declared workspace name to its row id, so the
+    // bypassed loader still needs a real workspace record.
+    if store
+        .workspace_id_by_name("default")
+        .await
+        .unwrap()
+        .is_none()
+    {
+        store
+            .create_workspace(
+                &cs_core::api::CreateWorkspaceRequest {
+                    name: "default".into(),
+                    script_root: root.canonicalize().unwrap().display().to_string(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+    }
     // Workspace data lives in the shared database now, so the handle must be
     // scoped even when the loader is bypassed.
     AppState::new(store.clone().with_workspace(1), config, runtime_config).unwrap()
@@ -186,7 +205,7 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
         get(&app, "/agents/heartbeat-policy").await,
         json!({"pollIntervalSecs":30, "checkIntervalSecs":5, "offlineAfterSecs":60})
     );
-    let registration = json!({"name":"node", "hostname":"test", "os":"unix", "arch":"test",
+    let registration = json!({"name":"node", "workspace":"default", "hostname":"test", "os":"unix", "arch":"test",
         "version":"test", "capacity":1});
     let registered = call(
         &app,
@@ -356,7 +375,7 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
         &app,
         "POST",
         "/agent/register",
-        json!({"name":"node", "hostname":"test", "os":"unix", "arch":"test",
+        json!({"name":"node", "workspace":"default", "hostname":"test", "os":"unix", "arch":"test",
             "version":"test", "capacity":1}),
         StatusCode::OK,
     )
@@ -391,18 +410,18 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
         "POST",
         "/agent/contact",
         json!({
-            "registration":{"name":"node","hostname":"test","os":"unix","arch":"test",
+            "registration":{"name":"node","workspace":"default","hostname":"test","os":"unix","arch":"test",
                 "version":"test","capacity":1},
-            "protocolVersion":2,
+            "protocolVersion":3,
             "agentId":agent,
             "capacity":1,
             "supportsExecutionOptions":true,
-            "workspaces":[{"readyReleases":[]}]
+            "workspace":{"workspaceId":"default","readyReleases":[]}
         }),
         StatusCode::OK,
     )
     .await;
-    let poll = &poll["workspaces"][0];
+    let poll = &poll["workspace"];
     assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
     let run_id = poll["tasks"][0]["runId"].as_str().unwrap();
     assert_eq!(poll["pendingRelease"], first.commit);
@@ -412,10 +431,16 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
     call(
         &app,
         "POST",
-        "/agent/runs/result",
-        json!({"runId":run_id,"agentId":agent,"status":"failed",
-            "error":format!("script version {} is not installed (or not synced) on this node", first.commit)}),
-        StatusCode::NO_CONTENT,
+        "/agent/contact",
+        json!({
+            "registration":{"name":"node","workspace":"default","hostname":"test","os":"unix","arch":"test","version":"test","capacity":1},
+            "protocolVersion":3,
+            "agentId":agent,
+            "capacity":0,
+            "workspace":{"workspaceId":"default","results":[{"runId":run_id,"agentId":agent,"status":"failed",
+                "error":format!("script version {} is not installed (or not synced) on this node", first.commit)}]}
+        }),
+        StatusCode::OK,
     )
     .await;
     let run = get(&app, &format!("/runs/{run_id}")).await;
@@ -434,18 +459,18 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
         "POST",
         "/agent/contact",
         json!({
-            "registration":{"name":"node","hostname":"test","os":"unix","arch":"test",
+            "registration":{"name":"node","workspace":"default","hostname":"test","os":"unix","arch":"test",
                 "version":"test","capacity":1},
-            "protocolVersion":2,
+            "protocolVersion":3,
             "agentId":agent,
             "capacity":0,
             "supportsExecutionOptions":true,
-            "workspaces":[{"readyReleases":[first.commit]}]
+            "workspace":{"workspaceId":"default","readyReleases":[first.commit]}
         }),
         StatusCode::OK,
     )
     .await;
-    assert!(ready["workspaces"][0]["pendingRelease"].is_null());
+    assert!(ready["workspace"]["pendingRelease"].is_null());
     call(
         &app,
         "POST",
@@ -459,18 +484,18 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
         "POST",
         "/agent/contact",
         json!({
-            "registration":{"name":"node","hostname":"test","os":"unix","arch":"test",
+            "registration":{"name":"node","workspace":"default","hostname":"test","os":"unix","arch":"test",
                 "version":"test","capacity":1},
-            "protocolVersion":2,
+            "protocolVersion":3,
             "agentId":agent,
             "capacity":1,
             "supportsExecutionOptions":true,
-            "workspaces":[{"readyReleases":[first.commit]}]
+            "workspace":{"workspaceId":"default","readyReleases":[first.commit]}
         }),
         StatusCode::OK,
     )
     .await;
-    let poll = &poll["workspaces"][0];
+    let poll = &poll["workspace"];
     assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
     assert_eq!(poll["tasks"][0]["jobName"], "release-job");
 }
@@ -487,7 +512,7 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
         &app,
         "POST",
         "/agent/register",
-        json!({"name":"no-release", "hostname":"test", "os":"unix", "arch":"test",
+        json!({"name":"no-release", "workspace":"default", "hostname":"test", "os":"unix", "arch":"test",
             "version":"test", "capacity":1}),
         StatusCode::OK,
     )
@@ -524,17 +549,17 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
         "POST",
         "/agent/contact",
         json!({
-            "registration":{"name":"no-release","hostname":"test","os":"unix","arch":"test",
+            "registration":{"name":"no-release","workspace":"default","hostname":"test","os":"unix","arch":"test",
                 "version":"test","capacity":1},
-            "protocolVersion":2,
+            "protocolVersion":3,
             "agentId":agent,
             "capacity":1,
-            "workspaces":[{}]
+            "workspace":{"workspaceId":"default"}
         }),
         StatusCode::OK,
     )
     .await;
-    assert!(contact["workspaces"][0]["currentRelease"].is_null());
+    assert!(contact["workspace"]["currentRelease"].is_null());
     let overview = get(&app, "/agents").await;
     assert_eq!(overview[0]["scriptRelease"]["versionId"], release.commit);
     assert_eq!(overview[0]["scriptRelease"]["status"], "unsupported");
@@ -563,21 +588,18 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
         "POST",
         "/agent/contact",
         json!({
-            "registration":{"name":"no-release","hostname":"test","os":"unix","arch":"test",
+            "registration":{"name":"no-release","workspace":"default","hostname":"test","os":"unix","arch":"test",
                 "version":"test","capacity":1},
-            "protocolVersion":2,
+            "protocolVersion":3,
             "agentId":agent,
             "capacity":1,
             "supportsExecutionOptions":true,
-            "workspaces":[{}]
+            "workspace":{"workspaceId":"default"}
         }),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(
-        contact["workspaces"][0]["tasks"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(contact["workspace"]["tasks"].as_array().unwrap().len(), 1);
 
     let poll = call(
         &app,
@@ -660,18 +682,22 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     // the single-node mode an eligible target.
     let pinned_agent = state
         .store
-        .register_agent(&AgentRegisterRequest {
-            name: "pinned".into(),
-            hostname: "test".into(),
-            os: "linux".into(),
-            arch: "arm64".into(),
-            version: "test".into(),
-            labels: Default::default(),
-            label: String::new(),
-            capacity: 1,
-            protocol_version: 0,
-            agent_id: None,
-        })
+        .register_agent(
+            &AgentRegisterRequest {
+                name: "pinned".into(),
+                workspace: "default".into(),
+                hostname: "test".into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                version: "test".into(),
+                labels: Default::default(),
+                label: String::new(),
+                capacity: 1,
+                protocol_version: 0,
+                agent_id: None,
+            },
+            1,
+        )
         .await
         .unwrap();
     let agents: Vec<cs_core::model::Agent> = store_agents(&state.store).await;
@@ -746,7 +772,7 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
         &app,
         "POST",
         "/agent/register",
-        json!({"name":"pinned", "hostname":"test", "os":"unix", "arch":"test", "version":"test", "capacity":1, "agentId":pinned_agent}),
+        json!({"name":"pinned", "workspace":"default", "hostname":"test", "os":"unix", "arch":"test", "version":"test", "capacity":1, "agentId":pinned_agent}),
         StatusCode::OK,
     )
     .await;
@@ -775,19 +801,19 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
         "POST",
         "/agent/contact",
         json!({
-            "registration":{"name":"pinned","hostname":"test","os":"unix","arch":"test",
+            "registration":{"name":"pinned","workspace":"default","hostname":"test","os":"unix","arch":"test",
                 "version":"test","capacity":1},
-            "protocolVersion":2,
+            "protocolVersion":3,
             "agentId":agent["agentId"],
             "capacity":1,
             "supportsExecutionOptions":true,
-            "workspaces":[{"readyReleases":[]}]
+            "workspace":{"workspaceId":"default","readyReleases":[]}
         }),
         StatusCode::OK,
     )
     .await;
     assert_eq!(
-        dispatch["workspaces"][0]["tasks"].as_array().map(Vec::len),
+        dispatch["workspace"]["tasks"].as_array().map(Vec::len),
         Some(1)
     );
     publish(&app, first_id, StatusCode::CREATED).await;

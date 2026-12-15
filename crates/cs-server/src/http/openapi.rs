@@ -72,6 +72,7 @@ impl Modify for SecurityAddon {
         super::console::update,
         super::console::remove,
         super::agents::list,
+        super::agents::list_all,
         super::agents::heartbeat_policy,
         super::agents::logs,
         super::agents::unwatch_logs,

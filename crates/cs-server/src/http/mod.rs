@@ -84,8 +84,8 @@ pub fn router(state: AppState, console: ConsoleAuth) -> Router {
     .0
 }
 
-fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id: String) -> Router {
-    let mut agent_routes = Router::new()
+fn scoped_api(state: AppState, console: ConsoleAuth, workspace_id: String) -> Router {
+    let agent_routes = Router::new()
         .route(
             "/agent/script-releases/{commit}",
             get(script_releases::manifest),
@@ -94,13 +94,6 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
             "/agent/script-releases/{commit}/blobs/{hash}",
             get(script_releases::blob),
         );
-    if legacy {
-        agent_routes = agent_routes
-            .route("/agent/register", post(register))
-            .route("/agent/heartbeat", post(heartbeat))
-            .route("/agent/poll", post(poll))
-            .route("/agent/runs/result", post(submit_result));
-    }
     let agent_routes = agent_routes.route_layer(middleware::from_fn_with_state(
         state.clone(),
         auth::require_agent_token,
@@ -270,7 +263,7 @@ async fn dispatch_workspace(
     // The outer wildcard route stores its own path parameters in extensions.
     // Inner handlers expect the parameters of the rewritten URI instead.
     request.extensions_mut().clear();
-    let inner = scoped_api(state, false, dispatch.console, workspace_id.clone())
+    let inner = scoped_api(state, dispatch.console, workspace_id.clone())
         .layer(Extension(dispatch.registry.clone()));
     Ok(inner
         .oneshot(request)
@@ -411,6 +404,12 @@ pub fn workspace_router(
         .with_state(backup_service);
     let console_routes = Router::new()
         .route(
+            "/admin/agents",
+            get(agents::list_all)
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(default.clone()),
+        )
+        .route(
             "/webhooks/defaults",
             get(webhook_settings::get_defaults).with_state(default.clone()),
         )
@@ -526,20 +525,15 @@ pub fn workspace_router(
         .route("/security", get(security::status).with_state(posture));
     if has_workspace {
         // 未带空间前缀的 legacy 业务路由都指向默认空间，只在启动时存在默认空间的情况下注册。
-        // Agent 的 legacy 单空间接口不在这里，它们按请求解析默认空间（见下），
+        // Agent 接口不在这里，它们按请求解析绑定的空间（见下），
         // 所以在空安装上创建空间后 agent 无需重启即可注册。
         api = api.merge(
-            scoped_api(
-                default.clone(),
-                false,
-                console.clone(),
-                batch.default_id.clone(),
-            )
-            .layer(Extension(registry.clone())),
+            scoped_api(default.clone(), console.clone(), batch.default_id.clone())
+                .layer(Extension(registry.clone())),
         );
     }
-    // Agent 批量协议与 legacy 单空间接口始终注册：它们按请求从 registry 取当前空间，
-    // 空安装上创建空间后无需重启服务端；还没有空间时返回 409 而不是 404。
+    // Agent 单空间协议始终注册：按请求从 registry 取绑定的空间，空安装上创建
+    // 空间后无需重启服务端；还没有空间时返回 409 而不是 404。
     api = api.merge(
         Router::new()
             .route("/agent/workspaces", get(agent_api::workspace_ids))
@@ -561,19 +555,19 @@ pub fn workspace_router(
             ))
             .with_state(batch.clone()),
     );
+    // Registration is workspace-aware: the node declares the workspace it
+    // binds to and the handler returns 404 when that workspace does not exist.
     api = api.merge(
         Router::new()
-            .route("/agent/register", post(agent_api::legacy_register))
-            .route("/agent/heartbeat", post(agent_api::legacy_heartbeat))
-            .route("/agent/poll", post(agent_api::legacy_poll))
-            .route("/agent/runs/result", post(agent_api::legacy_submit_result))
+            .route("/agent/register", post(register))
+            .route("/agent/heartbeat", post(heartbeat))
+            .route("/agent/poll", post(poll))
+            .route("/agent/runs/result", post(submit_result))
             .route_layer(middleware::from_fn_with_state(
                 default.clone(),
                 auth::require_agent_token,
             ))
-            .with_state(agent_api::LegacyState {
-                registry: registry.clone(),
-            }),
+            .with_state(default.clone()),
     );
     let dispatch = WorkspaceDispatch {
         registry: registry.clone(),

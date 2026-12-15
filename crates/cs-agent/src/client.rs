@@ -2,9 +2,7 @@ use std::time::Duration;
 
 use cs_core::api::{
     AgentContactRequest, AgentContactResponse, AgentLogPushRequest, AgentLogPushResponse,
-    AgentRegisterRequest, AgentRegisterResponse, AgentReleaseReport, AgentRunLogPushRequest,
-    AgentRunLogPushResponse, HeartbeatRequest, HeartbeatResponse, PollRequest, PollResponse,
-    TaskResultRequest, AGENT_POLL_INTERVAL_HEADER, MAX_AGENT_POLL_INTERVAL_SECS,
+    AgentRegisterRequest, AgentRegisterResponse, AgentRunLogPushRequest, AgentRunLogPushResponse,
 };
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Response};
@@ -90,68 +88,6 @@ pub async fn register(
     Ok(body.agent_id)
 }
 
-pub async fn heartbeat(
-    client: &Client,
-    server_url: &str,
-    agent_id: Uuid,
-    releases: AgentReleaseReport,
-) -> anyhow::Result<(PollResponse, Option<Duration>)> {
-    let response = client
-        .post(endpoint(server_url, "/api/v1/agent/heartbeat"))
-        .json(&HeartbeatRequest { agent_id, releases })
-        .send()
-        .await?;
-    let response = ensure_success(response).await?;
-    let interval = poll_interval(&response);
-    let current_release = if response.status() == reqwest::StatusCode::NO_CONTENT {
-        None
-    } else {
-        Some(response.json::<HeartbeatResponse>().await?.pending_release)
-    };
-    Ok((
-        PollResponse {
-            tasks: Vec::new(),
-            pending_release: None,
-            current_release,
-        },
-        interval,
-    ))
-}
-
-pub async fn poll(
-    client: &Client,
-    server_url: &str,
-    agent_id: Uuid,
-    capacity: i64,
-    releases: AgentReleaseReport,
-) -> anyhow::Result<(PollResponse, Option<Duration>)> {
-    let response = client
-        .post(endpoint(server_url, "/api/v1/agent/poll"))
-        .json(&PollRequest {
-            agent_id,
-            capacity,
-            releases,
-        })
-        .send()
-        .await?;
-    let response = ensure_success(response).await?;
-    let interval = poll_interval(&response);
-    Ok((response.json().await?, interval))
-}
-
-fn poll_interval(response: &Response) -> Option<Duration> {
-    let secs = response
-        .headers()
-        .get(AGENT_POLL_INTERVAL_HEADER)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()?;
-    (1..=MAX_AGENT_POLL_INTERVAL_SECS)
-        .contains(&secs)
-        .then(|| Duration::from_secs(secs))
-}
-
 pub(crate) async fn download(
     client: &Client,
     server_url: &str,
@@ -168,20 +104,6 @@ pub(crate) async fn download(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
-}
-
-pub async fn submit_result(
-    client: &Client,
-    server_url: &str,
-    result: &TaskResultRequest,
-) -> anyhow::Result<()> {
-    let response = client
-        .post(endpoint(server_url, "/api/v1/agent/runs/result"))
-        .json(result)
-        .send()
-        .await?;
-    ensure_success(response).await?;
-    Ok(())
 }
 
 fn endpoint(server_url: &str, path: &str) -> String {

@@ -101,6 +101,7 @@ services:
       CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
       CS_AGENT_TOKEN: ${CS_AGENT_TOKEN:?set CS_AGENT_TOKEN in .env}
       CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent}
+      CS_AGENT_WORKSPACE: ${CS_AGENT_WORKSPACE:?set CS_AGENT_WORKSPACE in .env}
       CS_AGENT_CAPACITY: ${CS_AGENT_CAPACITY:-8}
       CS_AGENT_LABELS: '${CS_AGENT_LABELS:-["env=dev","zone=local"]}'
       CS_AGENT_LOG: ${CS_AGENT_LOG:-info}
