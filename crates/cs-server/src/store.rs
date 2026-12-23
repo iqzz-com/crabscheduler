@@ -46,6 +46,11 @@ const AGENT_COLUMNS: &str =
     "id, name, agents.workspace_id, hostname, os, arch, version, protocol_version, labels, label, \
      capacity, status, accepts_tasks, last_heartbeat_at, online_since, registered_at";
 
+/// Nodes and logs removed together with a workspace.
+pub struct DeletedWorkspace {
+    pub agent_ids: Vec<Uuid>,
+}
+
 /// Filters accepted by [`Store::list_runs`].
 #[derive(Debug, Clone)]
 pub struct RunFilter {
@@ -573,6 +578,158 @@ impl Store {
         Self::workspace_info(&row)
     }
 
+    /// Delete a non-default workspace and every row it owns.
+    ///
+    /// The script directory on disk is never touched; it belongs to the
+    /// operator. Returns the nodes that were bound to the workspace so the
+    /// caller can drop their in-memory caches.
+    pub async fn delete_workspace(
+        &self,
+        name: &str,
+        script_scope: Option<&str>,
+    ) -> CsResult<DeletedWorkspace> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let row: Option<(i64, i64)> =
+            sqlx::query_as("SELECT id, is_default FROM workspaces WHERE name = ?")
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let (id, is_default) = row.ok_or_else(|| CsError::not_found("工作空间不存在"))?;
+        if is_default != 0 {
+            return Err(CsError::conflict("默认空间不能删除"));
+        }
+
+        let agent_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM agents WHERE workspace_id = ?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+        // Run log files are stored per job directory; remember the jobs so the
+        // directories can be removed once the transaction commits.
+        let job_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM jobs WHERE workspace_id = ?")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        sqlx::query(
+            "DELETE FROM expired_run_logs WHERE job_id IN (SELECT id FROM jobs WHERE workspace_id = ?)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        for table in [
+            "workflow_run_steps",
+            "job_runs",
+            "workflow_runs",
+            "workflow_steps",
+            "workflows",
+            "jobs",
+            "job_groups",
+            "webhook_outbox",
+            "webhook_deliveries",
+            "workspace_agent_releases",
+        ] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE workspace_id = ?"))
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+
+        // Nodes belong to one workspace. Remove them together with their
+        // capacity overrides and every user grant that points at them.
+        sqlx::query(
+            "DELETE FROM agent_capacity_overrides WHERE name IN (
+                 SELECT name FROM agents WHERE workspace_id = ?
+             )",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE console_users SET workspace_ids = (
+                 SELECT COALESCE(json_group_array(value), '[]')
+                 FROM json_each(console_users.workspace_ids) WHERE value <> ?
+             ) WHERE EXISTS (
+                 SELECT 1 FROM json_each(console_users.workspace_ids) WHERE value = ?
+             )",
+        )
+        .bind(name)
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE console_users SET agent_ids = (
+                 SELECT COALESCE(json_group_array(value), '[]')
+                 FROM json_each(console_users.agent_ids)
+                 WHERE value NOT IN (SELECT id FROM agents WHERE workspace_id = ?)
+             ) WHERE EXISTS (
+                 SELECT 1 FROM json_each(console_users.agent_ids)
+                 WHERE value IN (SELECT id FROM agents WHERE workspace_id = ?)
+             )",
+        )
+        .bind(id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query("DELETE FROM agents WHERE workspace_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        if let Some(scope) = script_scope {
+            sqlx::query("DELETE FROM script_snapshots WHERE scope = ?")
+                .bind(scope)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query("DELETE FROM script_publications WHERE scope = ?")
+                .bind(scope)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+
+        sqlx::query("DELETE FROM workspaces WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+
+        for job in job_ids {
+            let Ok(job) = parse_uuid(&job) else {
+                continue;
+            };
+            if let Err(err) = self.run_logs.remove_job(job).await {
+                tracing::warn!(
+                    job_id = %job,
+                    error = %err,
+                    "could not remove run logs of a deleted workspace"
+                );
+            }
+        }
+        Ok(DeletedWorkspace {
+            agent_ids: agent_ids
+                .iter()
+                .filter_map(|id| parse_uuid(id).ok())
+                .collect(),
+        })
+    }
+
     fn workspace_info(row: &SqliteRow) -> CsResult<WorkspaceInfo> {
         Ok(WorkspaceInfo {
             id: row.try_get::<i64, _>("id").map_err(db_err)?,
@@ -586,6 +743,12 @@ impl Store {
     pub fn with_script_scope(mut self, scope: String) -> Self {
         self.script_scope = Some(scope);
         self
+    }
+
+    /// Script release scope of this handle, used to drop a workspace's
+    /// snapshot history when the workspace is deleted.
+    pub fn script_scope(&self) -> Option<&str> {
+        self.script_scope.as_deref()
     }
 
     /// Scope this handle to one workspace. The pool is shared, so this is a

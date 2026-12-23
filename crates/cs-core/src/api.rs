@@ -419,6 +419,22 @@ pub struct DashboardSummary {
     pub slow_tasks: Vec<DashboardSlowTask>,
 }
 
+/// One workspace's slice of the cross-workspace dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDashboard {
+    pub workspace: String,
+    pub summary: DashboardSummary,
+}
+
+/// Aggregated dashboard across every workspace visible to the caller.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardOverview {
+    pub summary: DashboardSummary,
+    pub workspaces: Vec<WorkspaceDashboard>,
+}
+
 // ── Console accounts ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

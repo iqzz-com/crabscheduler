@@ -30,6 +30,11 @@
     </div>
   </div>
 
+  <v-tabs v-model="tab" color="primary" density="compact" class="mb-4 settings-tabs" show-arrows @update:model-value="load">
+    <v-tab value="current">{{ $t('当前空间') }}</v-tab>
+    <v-tab value="all">{{ $t('所有空间') }}</v-tab>
+  </v-tabs>
+
   <v-alert
     v-if="error"
     type="error"
@@ -42,7 +47,7 @@
   </v-alert>
 
   <v-alert
-    v-if="summary && summary.agentsOnline === 0 && summary.jobsEnabled > 0"
+    v-if="activeSummary && activeSummary.agentsOnline === 0 && activeSummary.jobsEnabled > 0"
     type="warning"
     variant="tonal"
     class="mb-5"
@@ -53,7 +58,7 @@
   </v-alert>
 
   <v-progress-linear
-    v-if="loading && !summary"
+    v-if="loading && !activeSummary"
     indeterminate
     color="primary"
     class="mb-5"
@@ -81,7 +86,7 @@
   <v-card class="surface-card mt-5 mb-5">
     <v-card-title class="d-flex align-center flex-wrap ga-3 px-5 pt-5">
       <span class="section-title">{{ $t('执行统计') }}</span>
-      <span class="text-caption text-medium-emphasis">{{ rangeLabel }} · 共 {{ summary?.runsCount ?? 0 }} 次</span>
+      <span class="text-caption text-medium-emphasis">{{ rangeLabel }} · 共 {{ activeSummary?.runsCount ?? 0 }} 次</span>
     </v-card-title>
     <v-card-text class="px-5 pb-5 pt-3">
       <div class="execution-stat-grid">
@@ -91,10 +96,11 @@
           <div v-if="stat.hint" class="text-caption text-medium-emphasis mt-1">{{ stat.hint }}</div>
         </div>
       </div>
-      <div v-if="!summary || summary.runsCount === 0" class="text-caption text-medium-emphasis mt-4">{{ $t('当前统计范围内暂无执行记录。') }}</div>
+      <div v-if="!activeSummary || activeSummary.runsCount === 0" class="text-caption text-medium-emphasis mt-4">{{ $t('当前统计范围内暂无执行记录。') }}</div>
     </v-card-text>
   </v-card>
 
+  <template v-if="tab === 'current'">
   <v-row class="mt-1">
     <v-col cols="12" lg="8">
       <v-card class="surface-card h-100">
@@ -177,6 +183,53 @@
       </v-card>
     </v-col>
   </v-row>
+  </template>
+
+  <v-row v-else class="mt-1">
+    <v-col cols="12">
+      <v-card class="surface-card">
+        <v-card-title class="d-flex align-center flex-wrap ga-3 px-5 pt-5">
+          <span class="section-title">{{ $t('各空间概况') }}</span>
+          <span class="text-caption text-medium-emphasis">{{ rangeLabel }}</span>
+        </v-card-title>
+        <v-card-text class="px-5 pb-5 pt-3">
+          <ResponsiveTable :label="$t('各空间概况')">
+            <thead>
+              <tr>
+                <th class="text-left">{{ $t('工作空间') }}</th>
+                <th class="text-left">{{ $t('任务') }}</th>
+                <th class="text-left">{{ $t('在线节点') }}</th>
+                <th class="text-left">{{ $t('排队中') }}</th>
+                <th class="text-left">{{ $t('运行中') }}</th>
+                <th class="text-left">{{ $t('执行次数') }}</th>
+                <th class="text-left">{{ $t('成功率') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in overview?.workspaces ?? []" :key="item.workspace">
+                <td data-label="工作空间"><code>{{ item.workspace }}</code></td>
+                <td data-label="任务">
+                  {{ item.summary.jobsTotal }}
+                  <span class="text-caption text-medium-emphasis">（{{ item.summary.jobsEnabled }} {{ $t('个已启用') }}）</span>
+                </td>
+                <td data-label="在线节点">
+                  {{ item.summary.agentsOnline }}
+                  <span class="text-caption text-medium-emphasis">/ {{ item.summary.agentsTotal }}</span>
+                </td>
+                <td data-label="排队中">{{ item.summary.runsQueued }}</td>
+                <td data-label="运行中">{{ item.summary.runsRunning }}</td>
+                <td data-label="执行次数">{{ item.summary.runsCount }}</td>
+                <td data-label="成功率">{{ item.summary.successRate.toFixed(1) }}%</td>
+              </tr>
+              <tr v-if="!loading && !overview?.workspaces.length">
+                <td colspan="7" class="text-medium-emphasis">{{ $t('还没有工作空间') }}</td>
+              </tr>
+            </tbody>
+          </ResponsiveTable>
+        </v-card-text>
+      </v-card>
+    </v-col>
+  </v-row>
 
   <RunDetailDialog v-model="runDialogOpen" :run="selectedRun" />
 </template>
@@ -190,13 +243,16 @@ import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
-import type { DashboardSummary, JobRun } from '@/types'
+import type { DashboardOverview, DashboardSummary, JobRun } from '@/types'
 import { formatDuration, formatRelative, triggerLabel } from '@/utils/format'
 import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
+const tab = ref<'current' | 'all'>('current')
 const summary = ref<DashboardSummary | null>(null)
+const overview = ref<DashboardOverview | null>(null)
 const recentRuns = ref<JobRun[]>([])
+const activeSummary = computed(() => tab.value === 'current' ? summary.value : overview.value?.summary ?? null)
 const recentRange = ref(24)
 const recentRangeOptions = computed(() => [
   { title: t('最近 24 小时'), value: 24 },
@@ -215,12 +271,16 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    const [summaryData, runsPage] = await Promise.all([
-      dashboardApi.summary(recentRange.value),
-      runsApi.list({ limit: 8 }),
-    ])
-    summary.value = summaryData
-    recentRuns.value = runsPage.items
+    if (tab.value === 'current') {
+      const [summaryData, runsPage] = await Promise.all([
+        dashboardApi.summary(recentRange.value),
+        runsApi.list({ limit: 8 }),
+      ])
+      summary.value = summaryData
+      recentRuns.value = runsPage.items
+    } else {
+      overview.value = await dashboardApi.overview(recentRange.value)
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -234,7 +294,7 @@ function openRun(run: JobRun) {
 }
 
 const stats = computed(() => {
-  const data = summary.value
+  const data = activeSummary.value
   return [
     {
       label: t('任务总数'),
@@ -268,7 +328,7 @@ const stats = computed(() => {
 })
 
 const executionStats = computed(() => {
-  const data = summary.value
+  const data = activeSummary.value
   return [
     { label: t('成功'), value: data?.runsSucceeded ?? 0, color: 'success', hint: '' },
     { label: t('失败'), value: data?.runsFailed ?? 0, color: 'error', hint: '' },
@@ -287,7 +347,11 @@ async function loadStatistics() {
   loading.value = true
   error.value = null
   try {
-    summary.value = await dashboardApi.summary(recentRange.value)
+    if (tab.value === 'current') {
+      summary.value = await dashboardApi.summary(recentRange.value)
+    } else {
+      overview.value = await dashboardApi.overview(recentRange.value)
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {

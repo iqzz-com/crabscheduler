@@ -8,4 +8,5 @@ export const workspacesApi = {
     globalApi.post<WorkspaceInfo>('/admin/workspaces', request),
   update: (name: string, request: UpdateWorkspaceRequest) =>
     globalApi.put<WorkspaceInfo>(`/admin/workspaces/${encodeURIComponent(name)}`, request),
+  remove: (name: string) => globalApi.delete(`/admin/workspaces/${encodeURIComponent(name)}`),
 }

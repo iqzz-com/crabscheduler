@@ -268,6 +268,147 @@ async fn admin_edits_workspace_name_and_script_root() {
     .await;
 }
 
+#[tokio::test]
+async fn admin_deletes_a_workspace_with_its_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let default = base.join("default-scripts");
+    let ops = base.join("ops-scripts");
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default": default})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
+
+    post(
+        &app,
+        "/admin/workspaces",
+        json!({"name": "ops", "scriptRoot": ops}),
+        StatusCode::OK,
+    )
+    .await;
+    post(
+        &app,
+        "/workspaces/ops/jobs",
+        json!({"name":"ops-job","command":"echo ops","scheduleKind":"manual",
+            "execution":shell_execution()}),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    call(
+        &app,
+        "DELETE",
+        "/admin/workspaces/ops",
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+
+    let listed = get(&app, "/admin/workspaces").await;
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|workspace| workspace["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["default"], "{listed}");
+
+    let catalog = get(&app, "/workspaces").await;
+    assert!(!catalog["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == "ops"));
+    call(
+        &app,
+        "GET",
+        "/workspaces/ops/jobs",
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    // The default workspace cannot be deleted, and a missing one is 404.
+    call(
+        &app,
+        "DELETE",
+        "/admin/workspaces/default",
+        Value::Null,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    call(
+        &app,
+        "DELETE",
+        "/admin/workspaces/ghost",
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    // The script directory itself is left for the operator.
+    assert!(ops.is_dir());
+
+    // The freed name and directory can be reused right away.
+    post(
+        &app,
+        "/admin/workspaces",
+        json!({"name": "ops", "scriptRoot": ops}),
+        StatusCode::OK,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn dashboard_overview_aggregates_all_workspaces() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let default = base.join("default-scripts");
+    let ops = base.join("ops-scripts");
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default": default})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
+    post(
+        &app,
+        "/admin/workspaces",
+        json!({"name": "ops", "scriptRoot": ops}),
+        StatusCode::OK,
+    )
+    .await;
+    for (path, name) in [
+        ("/jobs", "default-job"),
+        ("/workspaces/ops/jobs", "ops-job"),
+    ] {
+        post(
+            &app,
+            path,
+            json!({"name": name, "command": "echo hi", "scheduleKind": "manual",
+                "execution": shell_execution()}),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+
+    let overview = get(&app, "/dashboard/overview?rangeHours=24").await;
+    assert_eq!(overview["summary"]["jobsTotal"], 2, "{overview}");
+    let names: Vec<&str> = overview["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|workspace| workspace["workspace"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["default", "ops"], "{overview}");
+    assert_eq!(overview["workspaces"][1]["summary"]["jobsTotal"], 1);
+}
+
 fn config(base: &Path, roots: &Value) -> Config {
     Config::from_argv([
         "cs-server".into(),

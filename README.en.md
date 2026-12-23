@@ -235,8 +235,9 @@ in `.env` or as a command prefix both work.
 - **Console accounts**: the built-in administrator comes from `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD`. Admins can
   create users and grant read-only or read-write access plus workspace, agent and label scopes.
   Workspace and agent scoping filters visibility; it is not an execution sandbox.
-- **Multiple workspaces**: administrators create workspaces in **Administration → Workspaces** with a
-  unique name plus a script directory; the server checks that the path exists. Jobs, scripts and runs
+- **Multiple workspaces**: administrators create workspaces in **Administration → Workspaces** via **Add workspace** with a
+  unique name plus a script directory; the server checks that the path exists. Non-default workspaces can be
+  deleted together with their data; files in the script directory are kept. Jobs, scripts and runs
   are isolated per workspace. Each node binds to exactly one workspace via `CS_AGENT_WORKSPACE` and exits at startup if it does not exist; the console and script releases only apply to the current workspace.
 - **Script management**: create, edit and delete scripts and directories. Deleting a directory also
   removes its scripts and subdirectories; the confirmation shows the counts first. Only users with

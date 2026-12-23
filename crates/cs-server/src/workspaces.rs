@@ -366,6 +366,13 @@ impl WorkspaceRegistry {
             *default = Some(new_name);
         }
     }
+
+    /// Drop a workspace that is being deleted. The default workspace is never
+    /// removed, so `default_name` is left alone.
+    async fn remove(&self, name: &str) {
+        self.inner.states.write().await.remove(name);
+        self.inner.infos.write().await.remove(name);
+    }
 }
 
 /// Runtime state needed to turn an administrator's form submission into a
@@ -668,6 +675,50 @@ impl WorkspaceManager {
             "workspace updated"
         );
         Ok(info)
+    }
+
+    /// Delete a non-default workspace together with its data and live loops.
+    ///
+    /// Files in the script directory are left on disk; only database rows and
+    /// run logs owned by the workspace are removed.
+    pub async fn delete(&self, current_name: &str) -> Result<(), ApiError> {
+        let infos = self.registry.infos().await;
+        let existing = infos
+            .iter()
+            .find(|info| info.name == current_name)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("工作空间不存在"))?;
+        if existing.is_default {
+            return Err(ApiError::conflict("默认空间不能删除"));
+        }
+        let state = self
+            .registry
+            .get(&existing.name)
+            .await
+            .ok_or_else(|| ApiError::not_found("工作空间不存在"))?;
+        let scope = state.store.script_scope().map(str::to_owned);
+
+        // Retire the scheduler, offline check and webhook loops before deleting
+        // rows so they cannot write against a workspace that is going away.
+        self.stop_tasks(&existing.name);
+        let deleted = match self
+            .primary_store
+            .delete_workspace(&existing.name, scope.as_deref())
+            .await
+        {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                self.start_tasks(&existing.name, state);
+                return Err(err.into());
+            }
+        };
+        self.registry.remove(&existing.name).await;
+        for agent_id in deleted.agent_ids {
+            self.console_state.agent_logs.forget(agent_id).await;
+            self.console_state.log_watches.forget(agent_id);
+        }
+        tracing::info!(workspace = %existing.name, "workspace deleted");
+        Ok(())
     }
 
     async fn build_state(&self, info: &WorkspaceInfo, root: &Path) -> Result<AppState, ApiError> {

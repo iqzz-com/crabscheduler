@@ -433,6 +433,16 @@ export interface DashboardSlowTask {
   runs: number
 }
 
+export interface WorkspaceDashboard {
+  workspace: string
+  summary: DashboardSummary
+}
+
+export interface DashboardOverview {
+  summary: DashboardSummary
+  workspaces: WorkspaceDashboard[]
+}
+
 export interface TriggerJobResponse {
   runId: string
   runIds: string[]

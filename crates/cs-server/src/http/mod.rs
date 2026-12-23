@@ -20,7 +20,7 @@ pub mod workflows;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path, State};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{any, delete, get, patch, post, put};
@@ -323,6 +323,26 @@ async fn update_workspace(
     Ok(Json(manager.update(&name, request).await?))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/admin/workspaces/{name}",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    params(("name" = String, Path, description = "Workspace name")),
+    responses(
+        (status = 204, description = "Workspace deleted"),
+        (status = 404, description = "Workspace not found"),
+        (status = 409, description = "The default workspace cannot be deleted")
+    )
+)]
+async fn delete_workspace(
+    State(manager): State<WorkspaceManager>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    manager.delete(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn workspace_router(
     catalog: WorkspaceCatalog,
     states: Workspaces,
@@ -457,6 +477,10 @@ pub fn workspace_router(
         )
         .route("/workspaces", get(console::workspaces))
         .route(
+            "/dashboard/overview",
+            get(dashboard::overview).with_state(default.clone()),
+        )
+        .route(
             "/admin/workspaces",
             get(list_workspaces)
                 .merge(
@@ -470,6 +494,7 @@ pub fn workspace_router(
         .route(
             "/admin/workspaces/{name}",
             put(update_workspace)
+                .delete(delete_workspace)
                 .layer(DefaultBodyLimit::max(16 * 1024))
                 .layer(middleware::from_fn(auth::require_same_origin))
                 .layer(middleware::from_fn(console::require_admin))

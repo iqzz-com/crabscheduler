@@ -57,7 +57,7 @@ pub(super) struct Access {
 }
 
 impl Access {
-    fn allows(&self, id: &str) -> bool {
+    pub(super) fn allows(&self, id: &str) -> bool {
         self.identity.is_admin || self.workspace_ids.iter().any(|allowed| allowed == id)
     }
 
