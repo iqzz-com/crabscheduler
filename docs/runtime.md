@@ -27,6 +27,7 @@ TOML 配置文件：Docker Compose、Helm、独立二进制和本机开发都用
 - 运行环境用 `CS_ENV`（取值 `production` 或 `dev`），默认 `production`；裸 `ENV` 环境变量不会被读取。其他取值会在启动时报错，不会被当作生产环境静默忽略。
 - 会话 Cookie 与传输层：`CS_COOKIE_SECURE=true` 时 Cookie 带 `Secure`，只在 HTTPS（或 `localhost` 这类安全上下文）下生效；`false` 时明文 HTTP 也能登录，但登录态会被抓包复用。两种错配都不会静默：`production` + `false` 允许启动，启动日志一条 WARN，网页登录页与控制台顶部常驻警告；`true` 却在明文 HTTP 下访问时，`POST /api/v1/auth/login` 返回 `426 https_required`，同时服务端控制台和登录页显示改法（其他控制台接口保持原有 `401` 语义）。`dev` 模式免控制台登录，与该设置无关。
 - `GET /api/v1/security` 是公开接口，返回 `env` / `cookieSecure` / `secureRequest` 与 `warnings`，登录页和控制台页面用它显示上述提示；反向代理需发送 `X-Forwarded-Proto: https`，服务端据此判断请求是 HTTPS。
+- 定时调度统一按进程环境变量 `TZ` 解释 cron 表达式（IANA 名称，如 `TZ=Asia/Shanghai`，未设置时按系统时区，容器默认 UTC）。任务列表与详情的 `nextRunAt`、执行时间预览以及实际触发使用同一套时区，固定间隔按绝对时长计算不受影响；任务和运行仍以 UTC 存储、接口返回 UTC，控制台按浏览器本地时区显示。Docker 镜像已内置 `tzdata`，Compose 会把 `.env` 中的 `TZ` 注入 Server 和 Agent，Helm 使用 `server.timezone` / `agent.timezone`。
 
 ## 心跳、租约与离线判定
 

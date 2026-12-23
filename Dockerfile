@@ -14,8 +14,9 @@ RUN cargo build --locked --release -p cs-server -p cs-agent
 FROM debian:bookworm-slim AS runtime
 # 任务脚本里常需要网络排障命令，server 与 agent 统一内置（均为 --no-install-recommends 最小安装）：
 # curl/wget（HTTP）、ping、telnet、nc（端口探测）、dig/nslookup（DNS）、ip/ss（网络与端口）、ps（进程）。
+# tzdata 让 TZ 环境变量（调度 cron 与容器内脚本的本地时间）可用。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata \
        curl wget iputils-ping telnet netcat-openbsd dnsutils iproute2 procps \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 crabscheduler \

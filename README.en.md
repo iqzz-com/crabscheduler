@@ -198,6 +198,7 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | `CS_WEB_DIR`        | `web/dist`                    | Built frontend assets                                      |
 | `CS_DATA_DIR`       | `/data/crabscheduler-server`  | Data root: database, published files, backups              |
 | `CS_BACKUP_DIR`     | `backups` under `CS_DATA_DIR` | YAML configuration backup directory; follows `CS_DATA_DIR` |
+| `TZ`                | `UTC`                         | Time zone for cron scheduling and container local time (e.g. `Asia/Shanghai`); Compose injects it into server and agent |
 
 **Agent**
 

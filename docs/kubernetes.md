@@ -71,6 +71,8 @@ kubectl -n crabscheduler get secret crabscheduler-server-config \
   values 里），或使用下面的 `config.existingServerSecret` / `config.existingAgentSecret`。
 - `config.existingServerSecret` / `config.existingAgentSecret` 指向你自己的 Secret，键名须是
   `CS_*`（见 `.env.example`）；此时 chart 不生成对应 Secret，也不会因配置变更自动滚动 Pod。
+- `server.timezone` / `agent.timezone` 映射为容器环境变量 `TZ`（如 `Asia/Shanghai`）；定时调度的
+  cron 按 `server.timezone` 解释，留空使用容器默认 UTC。
 - `server.extraEnv` / `agent.extraEnv` 可追加环境变量，用于 chart 未覆盖的键，格式与容器 `env`
   列表相同。注意键名拼错**不会**报错，只会表现为该值没生效。
 

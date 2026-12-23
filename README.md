@@ -181,6 +181,7 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | `CS_WEB_DIR`        | `web/dist`                   | 前端构建产物目录                                                   |
 | `CS_DATA_DIR`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                                   |
 | `CS_BACKUP_DIR`     | `CS_DATA_DIR` 下的 `backups` | YAML 配置备份目录；默认跟随 `CS_DATA_DIR`                          |
+| `TZ`                | `UTC`                        | 定时调度的 cron 时区与容器本地时间（如 `Asia/Shanghai`）；Compose 同时注入 Server 和 Agent |
 
 **Agent**
 

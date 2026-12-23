@@ -104,17 +104,17 @@ pub async fn schedule_preview(
 ) -> Result<Json<JobSchedulePreview>, ApiError> {
     const COUNT: usize = 10;
     let workflow = state.store.get_workflow(id).await?;
-    let run_times =
-        if !workflow.enabled || workflow.schedule_kind == cs_core::model::ScheduleKind::Manual {
-            Vec::new()
-        } else {
-            cs_core::schedule::upcoming(
-                workflow.schedule_kind,
-                &workflow.schedule_expr,
-                Utc::now(),
-                COUNT,
-            )?
-        };
+    // 停用的工作流同样返回按计划计算的预计触发时间，便于停用期间查看。
+    let run_times = if workflow.schedule_kind == cs_core::model::ScheduleKind::Manual {
+        Vec::new()
+    } else {
+        cs_core::schedule::upcoming(
+            workflow.schedule_kind,
+            &workflow.schedule_expr,
+            Utc::now(),
+            COUNT,
+        )?
+    };
     Ok(Json(JobSchedulePreview {
         enabled: workflow.enabled,
         run_times,

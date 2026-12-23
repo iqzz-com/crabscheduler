@@ -69,6 +69,8 @@ services:
     environment:
       CS_BIND: ${CS_BIND:-0.0.0.0:8080}
       CS_SERVER_LOG: ${CS_SERVER_LOG:-info}
+      # 定时调度的 cron 时区与容器本地时间，IANA 名称；未设置时为 UTC。
+      TZ: ${TZ:-UTC}
       CS_ENV: ${CS_ENV:?set CS_ENV in .env (production or dev)}
       CS_COOKIE_SECURE: ${CS_COOKIE_SECURE:?set CS_COOKIE_SECURE in .env}
       CS_WEB_DIR: /app/web/dist
@@ -105,6 +107,7 @@ services:
       CS_AGENT_CAPACITY: ${CS_AGENT_CAPACITY:-8}
       CS_AGENT_LABELS: '${CS_AGENT_LABELS:-["env=dev","zone=local"]}'
       CS_AGENT_LOG: ${CS_AGENT_LOG:-info}
+      TZ: ${TZ:-UTC}
     volumes:
       - crabscheduler-agent-data:/data/crabscheduler-agent
 

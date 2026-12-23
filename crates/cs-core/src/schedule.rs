@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use cron::Schedule;
 use std::str::FromStr;
 
@@ -48,37 +48,34 @@ pub fn validate(kind: ScheduleKind, expr: &str) -> CsResult<()> {
     }
 }
 
-/// Next occurrence strictly after `after`.
+/// Next occurrence strictly after `after`, with cron fields interpreted in
+/// the process time zone (`TZ`, falling back to the system zone).
 pub fn next_after(
     kind: ScheduleKind,
     expr: &str,
     after: DateTime<Utc>,
 ) -> CsResult<Option<DateTime<Utc>>> {
-    match kind {
-        ScheduleKind::Manual => Ok(None),
-        ScheduleKind::Cron => {
-            let normalized = normalize_cron(expr);
-            let schedule = Schedule::from_str(&normalized).map_err(|err| {
-                CsError::validation(format!("invalid cron expression `{expr}`: {err}"))
-            })?;
-            Ok(schedule.after(&after).next())
-        }
-        ScheduleKind::Interval => {
-            let interval = interval_duration(expr)?;
-            after
-                .checked_add_signed(interval)
-                .map(Some)
-                .ok_or_else(interval_overflow)
-        }
-    }
+    Ok(upcoming(kind, expr, after, 1)?.into_iter().next())
 }
 
-/// Up to `limit` theoretical occurrences strictly after `after`, based on UTC.
+/// Up to `limit` theoretical occurrences strictly after `after`, with cron
+/// fields interpreted in the process time zone (`TZ`, falling back to the
+/// system zone). Intervals are absolute durations and ignore the zone.
 pub fn upcoming(
+    kind: ScheduleKind,
+    expr: &str,
+    after: DateTime<Utc>,
+    limit: usize,
+) -> CsResult<Vec<DateTime<Utc>>> {
+    upcoming_in(kind, expr, after, limit, &Local)
+}
+
+fn upcoming_in<Z: TimeZone>(
     kind: ScheduleKind,
     expr: &str,
     mut after: DateTime<Utc>,
     limit: usize,
+    zone: &Z,
 ) -> CsResult<Vec<DateTime<Utc>>> {
     match kind {
         ScheduleKind::Manual => Ok(Vec::new()),
@@ -86,7 +83,12 @@ pub fn upcoming(
             let schedule = Schedule::from_str(&normalize_cron(expr)).map_err(|err| {
                 CsError::validation(format!("invalid cron expression `{expr}`: {err}"))
             })?;
-            Ok(schedule.after(&after).take(limit).collect())
+            let start = after.with_timezone(zone);
+            Ok(schedule
+                .after(&start)
+                .take(limit)
+                .map(|time| time.with_timezone(&Utc))
+                .collect())
         }
         ScheduleKind::Interval => {
             let interval = interval_duration(expr)?;
@@ -218,6 +220,26 @@ mod tests {
         assert!(upcoming(ScheduleKind::Manual, "", after, 3)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn cron_fields_use_the_schedule_time_zone() {
+        let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let after = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        let times = upcoming_in(ScheduleKind::Cron, "0 9 * * *", after, 2, &shanghai).unwrap();
+        assert_eq!(
+            times,
+            vec![
+                Utc.with_ymd_and_hms(2024, 1, 1, 1, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2024, 1, 2, 1, 0, 0).unwrap(),
+            ]
+        );
+        // Intervals are absolute durations and ignore the zone.
+        let times = upcoming_in(ScheduleKind::Interval, "1h", after, 1, &shanghai).unwrap();
+        assert_eq!(
+            times,
+            vec![Utc.with_ymd_and_hms(2024, 1, 1, 1, 0, 0).unwrap()]
+        );
     }
 
     #[test]

@@ -136,8 +136,8 @@
           {{ previewError }}
         </v-alert>
         <template v-else-if="preview">
-          <p v-if="!preview.enabled">{{ $t('工作流已停用，不会自动触发。') }}</p>
-          <p v-else-if="previewTarget?.scheduleKind === 'manual'">{{ $t('此工作流仅手动触发，没有计划时间。') }}</p>
+          <p v-if="!preview.enabled" class="mb-2">{{ $t('工作流已停用，不会自动触发。') }}</p>
+          <p v-if="previewTarget?.scheduleKind === 'manual'">{{ $t('此工作流仅手动触发，没有计划时间。') }}</p>
           <p v-else-if="!preview.runTimes.length">{{ $t('没有未来的计划触发时间。') }}</p>
           <template v-else>
             <p class="text-caption text-medium-emphasis mb-2">{{ $t('以下为预计触发时间（浏览器本地时间），实际执行受节点与并发限制影响。') }}</p>

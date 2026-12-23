@@ -425,24 +425,21 @@ pub async fn schedule_preview(
     const COUNT: usize = 10;
     let job = state.store.get_job(parse_id(&id)?).await?;
     let now = Utc::now();
-    let run_times = if !job.enabled {
-        Vec::new()
+    // 暂停的任务仍按同样的计划计算预计触发时间，供管理员在重新启用前预览。
+    let first_interval_due = if job.enabled && job.schedule_kind == ScheduleKind::Interval {
+        state
+            .planned_runs
+            .read()
+            .await
+            .get(&job.id)
+            .filter(|plan| plan.job_updated_at == job.updated_at && plan.due_at > now)
+            .map(|plan| plan.due_at)
     } else {
-        let first_interval_due = if job.schedule_kind == ScheduleKind::Interval {
-            state
-                .planned_runs
-                .read()
-                .await
-                .get(&job.id)
-                .filter(|plan| plan.job_updated_at == job.updated_at && plan.due_at > now)
-                .map(|plan| plan.due_at)
-        } else {
-            None
-        };
-        let (after, count) = first_interval_due.map_or((now, COUNT), |due| (due, COUNT - 1));
-        let rest = schedule::upcoming(job.schedule_kind, &job.schedule_expr, after, count)?;
-        first_interval_due.into_iter().chain(rest).collect()
+        None
     };
+    let (after, count) = first_interval_due.map_or((now, COUNT), |due| (due, COUNT - 1));
+    let rest = schedule::upcoming(job.schedule_kind, &job.schedule_expr, after, count)?;
+    let run_times: Vec<_> = first_interval_due.into_iter().chain(rest).collect();
     Ok(Json(JobSchedulePreview {
         enabled: job.enabled,
         run_times,

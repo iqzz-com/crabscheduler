@@ -409,6 +409,39 @@ async fn dashboard_overview_aggregates_all_workspaces() {
     assert_eq!(overview["workspaces"][1]["summary"]["jobsTotal"], 1);
 }
 
+#[tokio::test]
+async fn paused_job_still_previews_upcoming_run_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let default = base.join("default-scripts");
+    std::fs::create_dir(&default).unwrap();
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default": default})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
+    let job = post(
+        &app,
+        "/jobs",
+        json!({"name":"paused-cron","command":"echo hi","scheduleKind":"cron",
+            "scheduleExpr":"0 9 * * *","enabled":false,"execution":shell_execution()}),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(job["enabled"], false);
+    let preview = get(
+        &app,
+        &format!("/jobs/{}/schedule-preview", job["id"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(preview["enabled"], false, "{preview}");
+    assert_eq!(
+        preview["runTimes"].as_array().unwrap().len(),
+        10,
+        "{preview}"
+    );
+}
+
 fn config(base: &Path, roots: &Value) -> Config {
     Config::from_argv([
         "cs-server".into(),

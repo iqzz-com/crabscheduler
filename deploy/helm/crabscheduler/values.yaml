@@ -54,6 +54,9 @@ server:
   bindAddress: "0.0.0.0"
 
   log: "info"
+  # 调度与容器时区（映射为 TZ，IANA 名称如 Asia/Shanghai）；留空使用容器默认 UTC。
+  # 定时调度的 cron 表达式按此时区解释。 / Scheduling and container time zone (TZ).
+  timezone: ""
   # production 建议配 cookieSecure = true 并把控制台放在 HTTPS 后面。设为 false 也能跑，
   # 但登录态明文传输：NOTES、启动日志、网页登录页与控制台顶部都会警告。
   env: "production"
@@ -150,6 +153,8 @@ agent:
   # 单节点并发容量，仅在其绑定的工作空间内生效，1–256。
   capacity: 8
   log: "info"
+  # 容器时区（映射为 TZ）；留空使用默认 UTC。 / Container time zone (TZ); empty = UTC.
+  timezone: ""
   # 任务匹配标签，例如 ["env=prod", "zone=cn-north"]。
   # 留空会退化为程序内置的 env=dev、zone=local，因此默认填一个生产向的标签。
   labels: ["env=prod"]

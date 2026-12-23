@@ -15,6 +15,7 @@ x-agent-env: &agent-env
   CS_AGENT_CAPACITY: ${CS_AGENT_CAPACITY:-8}
   CS_AGENT_LABELS: '${CS_AGENT_LABELS:-["env=dev","zone=local"]}'
   CS_AGENT_LOG: ${CS_AGENT_LOG:-info}
+  TZ: ${TZ:-UTC}
 
 services:
   crabscheduler-agent-python:
