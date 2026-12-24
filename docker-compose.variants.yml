@@ -27,6 +27,7 @@ services:
       args:
         CS_AGENT_TAG: ${CS_AGENT_TAG:-latest}
         CS_PYTHON_TAG: ${CS_PYTHON_TAG:-3.12-slim-trixie}
+        CS_PYTHON_VERSION: ${CS_PYTHON_VERSION:-3.12}
     image: crabscheduler-agent-python:local
     stop_grace_period: 45s
     restart: unless-stopped

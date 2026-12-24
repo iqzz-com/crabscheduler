@@ -1406,17 +1406,21 @@ async fn bulk_run_deletion_skips_active_and_unknown_ids() {
 async fn standard_runtimes_are_seeded_without_overwriting_existing_ones() {
     let (url, _dir) = temp_database();
     let store = Store::connect(&url).await.unwrap().with_workspace(1);
-    let seeded: Vec<String> = store
-        .execution_runtimes()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|runtime| runtime.id)
-        .collect();
+    let seeded = store.execution_runtimes().await.unwrap();
+    let seeded_ids: Vec<String> = seeded.iter().map(|runtime| runtime.id.clone()).collect();
     // A fresh install ships the standard runtimes in a stable order. `docker` and
     // `java` are not among them: containerised tasks belong in a script run by
     // `shell`, and a jar needs `-jar` before the path a runtime appends.
-    assert_eq!(seeded, ["shell", "python", "node"]);
+    assert_eq!(seeded_ids, ["shell", "python", "node"]);
+    let python = seeded
+        .iter()
+        .find(|runtime| runtime.id == "python")
+        .unwrap();
+    assert_eq!(
+        python.env.get("PYTHONPATH").map(String::as_str),
+        Some("."),
+        "released python scripts import top-level packages from the version root"
+    );
 
     // Saving replaces the list; the seed must not resurrect a removed runtime
     // on the next start either.

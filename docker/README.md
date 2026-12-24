@@ -6,9 +6,13 @@ Python 或容器运维能力的脚本任务。镜像不在 CI 中发布，需要
 
 | 目录                 | 基础镜像                         | 附加运行时                         | 适用场景                         |
 | -------------------- | -------------------------------- | ---------------------------------- | -------------------------------- |
-| `agent-with-python/` | `python:${CS_PYTHON_TAG}`        | Python 3.12 + `uv`（默认，可覆盖） | 运行 Python 任务                 |
+| `agent-with-python/` | `python:${CS_PYTHON_TAG}`        | Python `CS_PYTHON_VERSION`（uv 受管，默认 3.12）+ `uv` | 运行 Python 任务 |
 | `agent-with-java/`   | `eclipse-temurin:${CS_JAVA_TAG}` | JDK 11（默认，可覆盖）             | 运行或编译 Java，含发布 JAR      |
 | `agent-with-docker/` | 官方 Agent 镜像直接叠加          | Docker CLI（默认 27）+ docker 组   | 容器运维脚本（重启、查询、日志） |
+
+`agent-with-python` 的默认 `python` / `python3`、受管 CPython 与依赖都装在 `WORKDIR`
+下的 `/app/.venv`（Python 版本由 `CS_PYTHON_VERSION` 控制）；`CS_PYTHON_TAG` 只决定基础镜像。
+发布脚本的版本根目录通过 `python` 运行时的默认 `PYTHONPATH=.` 加入导入路径。
 
 所有镜像内置同一组网络排障工具：`curl` / `wget` / `ping` / `telnet` / `nc` / `dig` / `nslookup` /
 `ip` / `ss` / `ps`。官方 Agent 镜像在 runtime 阶段统一安装，Server 同样继承；`agent-with-java` /
@@ -31,6 +35,7 @@ docker compose --profile agent-python up -d --build   # 或 agent-java / agent-d
 
 ```bash
 # CS_PYTHON_TAG=3.12-slim-trixie
+# CS_PYTHON_VERSION=3.12    # uv 安装的 Python 版本（默认 3.12）
 # CS_JAVA_TAG=11-jdk-noble
 # CS_DOCKER_TAG=27-cli
 # CS_DOCKER_GID=0     # 仅 agent-docker：宿主 socket 属组，默认 0 只适合桌面运行时（见下节）
@@ -59,6 +64,7 @@ docker build -f docker/agent-with-docker/Dockerfile -t crabscheduler-agent-docke
 
 # 语言 / CLI 版本用构建参数覆盖，与 CS_AGENT_TAG 用法一致：
 #   --build-arg CS_PYTHON_TAG=3.13-slim-trixie
+#   --build-arg CS_PYTHON_VERSION=3.13
 #   --build-arg CS_JAVA_TAG=25-jdk-noble
 #   --build-arg CS_DOCKER_TAG=cli        # 跟随最新；默认 27-cli
 #   --build-arg CS_AGENT_TAG=<Agent 镜像版本，默认 latest>
